@@ -85,7 +85,17 @@ Other internal configuration APIs and attribute-based maps are not supported.
 
 Use concrete destinations with a public parameterless constructor. Diagnostics describe the rules without reading application data. Validate at startup or in tests: unmapped members otherwise keep their destination values. For example, `Email: unmapped` means you can map it explicitly with `ForMember(d => d.Email, o => o.MapFrom(...))` or intentionally ignore it.
 
-## Verify the boundary
+## Versioning and release tags
+
+The package version is defined once in `Directory.Build.props`. A release tag
+`vX.Y.Z` must point to the exact commit used to build package version `X.Y.Z`.
+Prereleases use matching names such as `v0.1.0-rc.2` and `0.1.0-rc.2`.
+Use annotated tags only after checking the final package on the supported runtimes.
+Never move or overwrite a published tag or reuse a published package version;
+make a new version for a correction. Source publication, tagging, and NuGet
+publication are separate steps. A tag alone does not mean the package is on NuGet.
+
+## Verification commands
 
 - With the .NET 8 SDK, `dotnet test tests/Compatibility` checks the replacement and its diagnostics using the .NET 8 test host. It does not use AutoMapper. With SDK 10, you can also open `Adinet.Mapping.slnx`; install the .NET 8 ASP.NET Core runtime to run the default tests, or use `-p:ContractTestFramework=net10.0` for a separate .NET 10 check.
 - `dotnet test tests/Reference14` runs the same consumer contract against the original, pinned 14.0.0 package in a separate test assembly. It is an optional development oracle, **not** a production dependency; [NuGet flags security advisories on that version](https://www.nuget.org/packages/AutoMapper/14.0.0).

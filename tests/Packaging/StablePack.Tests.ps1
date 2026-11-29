@@ -51,7 +51,13 @@ try {
     if (Test-Path (Join-Path $out 'Fixture.0.1.0.nupkg')) { throw 'A refused pack emitted a stable artifact' }
     Invoke-PackProbe '' @('-p:PackageVersion=0.1.0-dev.1')
     Remove-Item -LiteralPath 'Untracked.cs'
-    Invoke-PackProbe '' @("-p:RepositoryUrl=$url")
+    Invoke-PackProbe ADINET002 @('-p:RepositoryUrl=https://example.invalid/org%GG/fixture')
+    Invoke-PackProbe ADINET002 @('-p:RepositoryUrl=https://example.invalid/ORG/fixture')
+    $url = 'https://example.invalid/org%20name/fixture%20name'
+    & git remote set-url origin $url
+    if ($LASTEXITCODE -ne 0) { throw 'fixture encoded origin setup failed' }
+    # MSBuild command-line properties require escaping literal percent signs.
+    Invoke-PackProbe '' @("-p:RepositoryUrl=$($url.Replace('%', '%25'))")
 
     $zip = [IO.Compression.ZipFile]::OpenRead((Join-Path $out 'Fixture.0.1.0.nupkg'))
     try {
