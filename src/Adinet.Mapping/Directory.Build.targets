@@ -10,12 +10,11 @@
            Text="Stable packages require a clean source checkout. Commit the intended sources and pack from a fresh checkout of that commit." />
     <Error Condition="!$([System.Text.RegularExpressions.Regex]::IsMatch('$(RepositoryUrl)', '^https://[a-zA-Z0-9.-]+(:[0-9]+)?/([a-zA-Z0-9._~/-]|%[0-9a-fA-F]{2})+\z'))"
            Code="ADINET002" Text="Set RepositoryUrl to the canonical HTTPS source repository URL, without credentials, query or fragment." />
-    <Exec Command="git config --local --get remote.origin.url"
-          WorkingDirectory="$(MSBuildProjectDirectory)" IgnoreExitCode="true" ConsoleToMSBuild="true" StandardOutputImportance="Low">
+    <Exec Command="git config --local --fixed-value --get remote.origin.url &quot;$([System.String]::Copy('$(RepositoryUrl)').Replace('%', '%%'))&quot;"
+          WorkingDirectory="$(MSBuildProjectDirectory)" IgnoreExitCode="true" StandardOutputImportance="Low">
       <Output TaskParameter="ExitCode" PropertyName="_AdinetOriginMatch" />
-      <Output TaskParameter="ConsoleOutput" PropertyName="_AdinetOriginUrl" />
     </Exec>
-    <Error Condition="'$(_AdinetOriginMatch)' != '0' Or !$([System.String]::Equals('$(_AdinetOriginUrl)', '$(RepositoryUrl)', System.StringComparison.Ordinal))" Code="ADINET002"
+    <Error Condition="'$(_AdinetOriginMatch)' != '0'" Code="ADINET002"
            Text="RepositoryUrl must match the HTTPS origin URL of the release checkout." />
     <Exec Command="git branch --remotes --contains HEAD --list &quot;origin/*&quot;" WorkingDirectory="$(MSBuildProjectDirectory)"
           ConsoleToMSBuild="true" StandardOutputImportance="Low">

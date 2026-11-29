@@ -10,6 +10,7 @@ $url = 'https://example.invalid/org/fixture'
 function Invoke-PackProbe([string]$expectedError, [string[]]$properties) {
     $log = & dotnet pack -c Release --no-restore -o $out @properties 2>&1 | Out-String
     $code = $LASTEXITCODE
+    if ($log.Contains('SYNTHETIC_SECRET_MARKER')) { throw 'Origin credential appeared in pack output' }
     if ($expectedError) {
         if ($code -eq 0 -or -not $log.Contains($expectedError)) { throw $log }
     } elseif ($code -ne 0) { throw $log }
@@ -51,10 +52,15 @@ try {
     if (Test-Path (Join-Path $out 'Fixture.0.1.0.nupkg')) { throw 'A refused pack emitted a stable artifact' }
     Invoke-PackProbe '' @('-p:PackageVersion=0.1.0-dev.1')
     Remove-Item -LiteralPath 'Untracked.cs'
+    & git remote set-url origin 'https://SYNTHETIC_SECRET_MARKER@example.invalid/org/fixture'
+    Invoke-PackProbe ADINET002 @("-p:RepositoryUrl=$url", '-v:diag')
+    & git remote set-url origin $url
+    & git config --add remote.origin.url 'https://example.invalid/other/fixture'
+    Invoke-PackProbe '' @("-p:RepositoryUrl=$url")
     Invoke-PackProbe ADINET002 @('-p:RepositoryUrl=https://example.invalid/org%GG/fixture')
     Invoke-PackProbe ADINET002 @('-p:RepositoryUrl=https://example.invalid/ORG/fixture')
     $url = 'https://example.invalid/org%20name/fixture%20name'
-    & git remote set-url origin $url
+    & git config --replace-all remote.origin.url $url
     if ($LASTEXITCODE -ne 0) { throw 'fixture encoded origin setup failed' }
     # MSBuild command-line properties require escaping literal percent signs.
     Invoke-PackProbe '' @("-p:RepositoryUrl=$($url.Replace('%', '%25'))")
