@@ -1,0 +1,44 @@
+<Project>
+  <!-- Development prereleases can be packed locally. A stable package must identify its exact source. -->
+  <Target Name="ValidateStablePackageSource" BeforeTargets="GenerateNuspec"
+          Condition="!$([System.Text.RegularExpressions.Regex]::IsMatch('$(PackageVersion)', '^[^+]*-'))">
+    <Exec Command="git --no-optional-locks status --porcelain=v1 --untracked-files=normal --ignore-submodules=none"
+          WorkingDirectory="$(MSBuildProjectDirectory)" ConsoleToMSBuild="true" StandardOutputImportance="Low">
+      <Output TaskParameter="ConsoleOutput" ItemName="_AdinetReleaseChanges" />
+    </Exec>
+    <Error Condition="'@(_AdinetReleaseChanges->Count())' != '0'" Code="ADINET001"
+           Text="Stable packages require a clean source checkout. Commit the intended sources and pack from a fresh checkout of that commit." />
+    <Error Condition="!$([System.Text.RegularExpressions.Regex]::IsMatch('$(RepositoryUrl)', '^https://[a-zA-Z0-9.-]+(:[0-9]+)?/[a-zA-Z0-9._~/-]+\z'))"
+           Code="ADINET002" Text="Set RepositoryUrl to the canonical HTTPS source repository URL, without credentials, query or fragment." />
+    <Exec Command="git config --local --fixed-value --get remote.origin.url &quot;$(RepositoryUrl)&quot;"
+          WorkingDirectory="$(MSBuildProjectDirectory)" IgnoreExitCode="true" StandardOutputImportance="Low">
+      <Output TaskParameter="ExitCode" PropertyName="_AdinetOriginMatch" />
+    </Exec>
+    <Error Condition="'$(_AdinetOriginMatch)' != '0'" Code="ADINET002"
+           Text="RepositoryUrl must match the HTTPS origin URL of the release checkout." />
+    <Exec Command="git branch --remotes --contains HEAD --list &quot;origin/*&quot;" WorkingDirectory="$(MSBuildProjectDirectory)"
+          ConsoleToMSBuild="true" StandardOutputImportance="Low">
+      <Output TaskParameter="ConsoleOutput" ItemName="_AdinetPublishedRefs" />
+    </Exec>
+    <Error Condition="'@(_AdinetPublishedRefs->Count())' == '0'" Code="ADINET006"
+           Text="Pack from a fresh checkout whose commit is reachable from an origin tracking branch." />
+    <Exec Command="git ls-files --others --ignored --exclude-standard -- &quot;:(icase)*.cs&quot; &quot;:(exclude)bin/**&quot; &quot;:(exclude)obj/**&quot;"
+          WorkingDirectory="$(MSBuildProjectDirectory)" ConsoleToMSBuild="true" StandardOutputImportance="Low">
+      <Output TaskParameter="ConsoleOutput" ItemName="_AdinetIgnoredSources" />
+    </Exec>
+    <Error Condition="'@(_AdinetIgnoredSources->Count())' != '0'" Code="ADINET005"
+           Text="Ignored C# sources found outside build output directories. Pack from a fresh checkout." />
+    <Error Condition="'$(NoBuild)' == 'true' Or '$(NuspecFile)' != ''" Code="ADINET003"
+           Text="Build the stable package from source with the project manifest; do not use --no-build or a custom nuspec." />
+    <Exec Command="git rev-parse --verify HEAD" WorkingDirectory="$(MSBuildProjectDirectory)"
+          ConsoleToMSBuild="true" StandardOutputImportance="Low">
+      <Output TaskParameter="ConsoleOutput" PropertyName="_AdinetReleaseCommit" />
+    </Exec>
+    <Error Condition="'$(RepositoryCommit)' != '' And '$(RepositoryCommit)' != '$(_AdinetReleaseCommit)'"
+           Code="ADINET004" Text="RepositoryCommit must match the commit being built." />
+    <PropertyGroup>
+      <RepositoryCommit>$(_AdinetReleaseCommit)</RepositoryCommit>
+      <RepositoryType>git</RepositoryType>
+    </PropertyGroup>
+  </Target>
+</Project>

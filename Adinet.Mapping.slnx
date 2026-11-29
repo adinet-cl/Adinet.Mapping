@@ -1,0 +1,8 @@
+<Solution>
+  <Folder Name="/src/">
+    <Project Path="src/Adinet.Mapping/Adinet.Mapping.csproj" />
+  </Folder>
+  <Folder Name="/tests/">
+    <Project Path="tests/Compatibility/Compatibility.csproj" />
+  </Folder>
+</Solution>

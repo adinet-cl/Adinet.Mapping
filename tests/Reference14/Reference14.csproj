@@ -1,0 +1,7 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <Import Project="../Contract.props" />
+  <ItemGroup>
+    <!-- Reference implementation for contract tests only. Never shipped. -->
+    <PackageReference Include="AutoMapper" Version="[14.0.0]" />
+  </ItemGroup>
+</Project>
