@@ -30,6 +30,12 @@ try {
     & git -c user.name=Fixture -c user.email=fixture@example.invalid -c commit.gpgSign=false commit -qm 'test: create isolated pack fixture'
     if ($LASTEXITCODE -ne 0) { throw 'git commit failed' }
     $commit = & git rev-parse HEAD
+    foreach ($platform in @('Windows_NT', 'Unix')) {
+        $query = & dotnet msbuild Fixture.csproj -nologo -t:GetAdinetOriginQuery "-p:OS=$platform" '-p:RepositoryUrl=https://example.invalid/org%2520name/fixture' -getProperty:_AdinetOriginQuery
+        if ($LASTEXITCODE -ne 0) { throw 'Origin query evaluation failed' }
+        $expectedQuery = if ($platform -eq 'Windows_NT') { 'https://example.invalid/org%%20name/fixture' } else { 'https://example.invalid/org%20name/fixture' }
+        if ($query -cne $expectedQuery) { throw "Incorrect origin query for $platform" }
+    }
     & dotnet restore --configfile NuGet.Config
     if ($LASTEXITCODE -ne 0) { throw 'fixture restore failed' }
 
