@@ -30,12 +30,16 @@ public static class MapperOptionsExtensions
     // Retained for clients that explicitly called the preview.2 extension.
     public static TDestination Map<TSource, TDestination>(this IMapper mapper, TSource source,
         Action<IMappingOperationOptions<TSource, TDestination>> options) =>
-        mapper.Map<TSource, TDestination>(source, default!, options);
+        mapper is Mapper builtIn ? builtIn.MapNew(source, options) :
+            mapper.Map<TSource, TDestination>(source, default!, options);
 }
 
 public abstract class TypedMapperOptions : ITypedMapperOptions
 {
     public TDestination Map<TSource, TDestination>(TSource source, Action<IMappingOperationOptions<TSource, TDestination>> options) =>
+        MapNew(source, options);
+
+    internal virtual TDestination MapNew<TSource, TDestination>(TSource source, Action<IMappingOperationOptions<TSource, TDestination>> options) =>
         Map<TSource, TDestination>(source, default!, options);
 
     public abstract TDestination Map<TSource, TDestination>(TSource source, TDestination destination,
@@ -50,6 +54,8 @@ public sealed class Mapper : TypedMapperOptions, IMapper
         this.configuration = configuration as MapperConfiguration ?? throw new ArgumentException("Expected a MapperConfiguration.", nameof(configuration));
 
     public IConfigurationProvider ConfigurationProvider => configuration;
+    internal override TDestination MapNew<TSource, TDestination>(TSource source, Action<IMappingOperationOptions<TSource, TDestination>> options) =>
+        (TDestination)ConvertValue(source, typeof(TSource), typeof(TDestination), null, 0, NewContext(options))!;
     public TDestination Map<TDestination>(object? source) =>
         (TDestination)ConvertValue(source, source?.GetType() ?? typeof(object), typeof(TDestination), null, 0, ResolutionContext.WithoutOptions)!;
     public TDestination Map<TSource, TDestination>(TSource source) =>
