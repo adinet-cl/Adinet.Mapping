@@ -4,7 +4,7 @@
     <PackageId>Adinet.Mapping</PackageId>
     <Version>$(AdinetMappingVersion)</Version>
     <PublishRepositoryUrl>true</PublishRepositoryUrl>
-    <RepositoryUrl>https://github.com/chechooxd/Adinet.Mapping</RepositoryUrl>
+    <RepositoryUrl>https://github.com/adinet-cl/Adinet.Mapping</RepositoryUrl>
     <Authors>Adinet.Mapping contributors</Authors>
     <Description>Independent object mapper with a source-compatible subset of the AutoMapper 14 API.</Description>
     <PackageLicenseExpression>MIT</PackageLicenseExpression>
