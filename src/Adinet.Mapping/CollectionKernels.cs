@@ -178,4 +178,137 @@ internal static class CollectionKernels
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     public static HashSet<T>? CopyHashSet<T>(IEnumerable<T>? source, bool allowNull) =>
         source is null ? (allowNull ? null : []) : [.. source];
+
+    public static TDst[]? MapToArrayWithPlan<TSrc, TDst>(
+        IEnumerable<TSrc>? source,
+        MapperConfiguration.MappingPlan elemPlan,
+        int depth,
+        ResolutionContext context,
+        bool allowNull)
+    {
+        if (source is null)
+            return allowNull ? null : [];
+
+        if (depth > 64) CompiledPlanBuilder.ThrowDepthExceeded();
+        var fn = elemPlan.GetOrCompileTyped<TSrc, TDst>();
+
+        if (source is TSrc[] srcArray)
+        {
+            if (srcArray.Length == 0) return [];
+            var result = new TDst[srcArray.Length];
+            for (var i = 0; i < srcArray.Length; i++)
+            {
+                var item = srcArray[i];
+                result[i] = item is null ? default! : fn(item, default!, false, depth, context);
+            }
+            return result;
+        }
+
+        if (source is List<TSrc> srcList)
+        {
+            var count = srcList.Count;
+            if (count == 0) return [];
+            var result = new TDst[count];
+            var span = CollectionsMarshal.AsSpan(srcList);
+            for (var i = 0; i < span.Length; i++)
+            {
+                var item = span[i];
+                result[i] = item is null ? default! : fn(item, default!, false, depth, context);
+            }
+            return result;
+        }
+
+        if (source is ICollection<TSrc> collection)
+        {
+            var count = collection.Count;
+            if (count == 0) return [];
+            var result = new TDst[count];
+            var i = 0;
+            foreach (var item in collection)
+                result[i++] = item is null ? default! : fn(item, default!, false, depth, context);
+            return result;
+        }
+
+        var list = new List<TDst>();
+        foreach (var item in source)
+            list.Add(item is null ? default! : fn(item, default!, false, depth, context));
+        return list.ToArray();
+    }
+
+    public static List<TDst>? MapToListWithPlan<TSrc, TDst>(
+        IEnumerable<TSrc>? source,
+        MapperConfiguration.MappingPlan elemPlan,
+        int depth,
+        ResolutionContext context,
+        bool allowNull)
+    {
+        if (source is null)
+            return allowNull ? null : [];
+
+        if (depth > 64) CompiledPlanBuilder.ThrowDepthExceeded();
+        var fn = elemPlan.GetOrCompileTyped<TSrc, TDst>();
+
+        if (source is List<TSrc> srcList)
+        {
+            var count = srcList.Count;
+            var result = new List<TDst>(count);
+            if (count == 0) return result;
+            CollectionsMarshal.SetCount(result, count);
+            var srcSpan = CollectionsMarshal.AsSpan(srcList);
+            var dstSpan = CollectionsMarshal.AsSpan(result);
+            for (var i = 0; i < srcSpan.Length; i++)
+            {
+                var item = srcSpan[i];
+                dstSpan[i] = item is null ? default! : fn(item, default!, false, depth, context);
+            }
+            return result;
+        }
+
+        if (source is TSrc[] srcArray)
+        {
+            var count = srcArray.Length;
+            var result = new List<TDst>(count);
+            if (count == 0) return result;
+            CollectionsMarshal.SetCount(result, count);
+            var dstSpan = CollectionsMarshal.AsSpan(result);
+            for (var i = 0; i < srcArray.Length; i++)
+            {
+                var item = srcArray[i];
+                dstSpan[i] = item is null ? default! : fn(item, default!, false, depth, context);
+            }
+            return result;
+        }
+
+        if (source is ICollection<TSrc> collection)
+        {
+            var result = new List<TDst>(collection.Count);
+            foreach (var item in collection)
+                result.Add(item is null ? default! : fn(item, default!, false, depth, context));
+            return result;
+        }
+
+        var list = new List<TDst>();
+        foreach (var item in source)
+            list.Add(item is null ? default! : fn(item, default!, false, depth, context));
+        return list;
+    }
+
+    public static HashSet<TDst>? MapToHashSetWithPlan<TSrc, TDst>(
+        IEnumerable<TSrc>? source,
+        MapperConfiguration.MappingPlan elemPlan,
+        int depth,
+        ResolutionContext context,
+        bool allowNull)
+    {
+        if (source is null)
+            return allowNull ? null : [];
+
+        if (depth > 64) CompiledPlanBuilder.ThrowDepthExceeded();
+        var fn = elemPlan.GetOrCompileTyped<TSrc, TDst>();
+        var capacity = source is ICollection<TSrc> col ? col.Count : 0;
+        var set = capacity > 0 ? new HashSet<TDst>(capacity) : new HashSet<TDst>();
+        foreach (var item in source)
+            set.Add(item is null ? default! : fn(item, default!, false, depth, context));
+        return set;
+    }
 }

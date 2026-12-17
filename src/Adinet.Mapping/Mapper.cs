@@ -139,7 +139,7 @@ public sealed class Mapper : TypedMapperOptions, IMapper
             ? typeof(TSource)
             : source.GetType();
 
-        if (RuntimeHelpers.Equals(runtime, typeof(TSource)) &&
+        if (ReferenceEquals(runtime, typeof(TSource)) &&
             configuration.TryPlan(new Pair(typeof(TSource), typeof(TDestination)), out var exactPlan) &&
             exactPlan.SupportsCompiledExecution)
         {
@@ -225,7 +225,10 @@ public sealed class Mapper : TypedMapperOptions, IMapper
         ArgumentNullException.ThrowIfNull(configure);
         var options = new OperationOptions<TSource, TDestination>();
         configure(options);
-        return new ResolutionContext(options.Items);
+        return new ResolutionContext(
+            options.Items,
+            perCallBeforeMap: options.BeforeMapAction,
+            perCallAfterMap: options.AfterMapAction);
     }
 
     internal static Type? EnumerableElement(Type type) => TypeDetails.Get(type).EnumerableElementType;
@@ -279,8 +282,9 @@ public sealed class Mapper : TypedMapperOptions, IMapper
             var target = existing ?? CreateDestination(destination);
             foreach (var binding in plan.Bindings)
             {
-                var (property, rule, mayUseMemberPlan) = binding;
-                if (rule?.Read is null) continue;
+                if (binding.CoveredByConstructor) continue;
+                var (property, rule, mayUseMemberPlan, _) = binding;
+                if (rule?.Read is null || rule.IsIgnored) continue;
                 try
                 {
                     var propDstDetails = TypeDetails.Get(property.PropertyType);

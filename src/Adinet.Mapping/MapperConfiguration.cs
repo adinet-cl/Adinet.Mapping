@@ -1,4 +1,5 @@
 using System.Collections.Frozen;
+using System.Linq.Expressions;
 using System.Reflection;
 using System.Runtime.CompilerServices;
 
@@ -44,12 +45,38 @@ public sealed class MapperConfiguration : IConfigurationProvider
             HashCode.Combine(RuntimeHelpers.GetHashCode(obj.Source), RuntimeHelpers.GetHashCode(obj.Destination));
     }
 
-    internal sealed record Binding(PropertyInfo Target, MemberRule? Rule, bool MayUsePlan)
+    internal sealed record Binding(
+        PropertyInfo Target,
+        MemberRule? Rule,
+        bool MayUsePlan,
+        bool CoveredByConstructor = false)
     {
         public Type? CollectionElement { get; } = Rule?.Read is not null
             ? TypeDetails.Get(Target.PropertyType).ElementType
             : null;
     }
+
+    internal sealed record PathBinding(
+        PropertyInfo[] Path,
+        string PathKey,
+        MemberRule Rule,
+        Delegate? PathCondition);
+
+    internal sealed record CtorArgBinding(
+        ParameterInfo Parameter,
+        Type SourceType,
+        string Description,
+        LambdaExpression? SourceExpression,
+        Delegate? ContextualDelegate,
+        bool IsDefaultValue,
+        object? DefaultValue);
+
+    internal sealed record ConstructorPlan(
+        ConstructorInfo? Constructor,
+        CtorArgBinding[] Arguments,
+        HashSet<string> CoveredProperties,
+        bool IsSatisfied,
+        string? FailureReason);
 
     internal sealed record CompiledPlanDelegates(
         Delegate Typed,
@@ -65,27 +92,90 @@ public sealed class MapperConfiguration : IConfigurationProvider
         public MappingPlan(
             MapperConfiguration owner,
             Pair pair,
+            MemberList memberList,
             Binding[] bindings,
+            PathBinding[] pathBindings,
+            HashSet<string> pathCoveredRootProperties,
+            HashSet<string> ignoredSourceMembers,
+            ConstructorPlan? constructorPlan,
+            LambdaExpression? constructUsingExpression,
+            Delegate? constructUsingDelegate,
+            Delegate? typeConverterDelegate,
+            byte typeConverterArity,
+            object? typeConverterInstance,
+            Type? typeConverterType,
+            Action<object, object, ResolutionContext>[] beforeMapActions,
+            Delegate[] typedBeforeMapActions,
+            Type[] beforeMapServiceTypes,
             Action<object, object, ResolutionContext>[] afterMapActions,
             Delegate[] typedAfterMapActions,
-            int depthLimit)
+            Type[] afterMapServiceTypes,
+            int depthLimit,
+            bool allowNullCollections,
+            bool allowNullDestinationValues,
+            bool disableCtorValidation,
+            Func<PropertyInfo, bool>? shouldMapProperty)
         {
             this.owner = owner;
             Pair = pair;
+            MemberList = memberList;
             Bindings = bindings;
+            PathBindings = pathBindings;
+            PathCoveredRootProperties = pathCoveredRootProperties;
+            IgnoredSourceMembers = ignoredSourceMembers;
+            ConstructorPlan = constructorPlan;
+            ConstructUsingExpression = constructUsingExpression;
+            ConstructUsingDelegate = constructUsingDelegate;
+            TypeConverterDelegate = typeConverterDelegate;
+            TypeConverterArity = typeConverterArity;
+            TypeConverterInstance = typeConverterInstance;
+            TypeConverterType = typeConverterType;
+            BeforeMapActions = beforeMapActions;
+            TypedBeforeMapActions = typedBeforeMapActions;
+            BeforeMapServiceTypes = beforeMapServiceTypes;
             AfterMapActions = afterMapActions;
             TypedAfterMapActions = typedAfterMapActions;
+            AfterMapServiceTypes = afterMapServiceTypes;
             DepthLimit = depthLimit;
+            AllowNullCollections = allowNullCollections;
+            AllowNullDestinationValues = allowNullDestinationValues;
+            DisableCtorValidation = disableCtorValidation;
+            ShouldMapProperty = shouldMapProperty;
 
             if (RuntimeFeature.IsDynamicCodeSupported)
                 compiledLazy = new Lazy<CompiledPlanDelegates>(BuildDelegates, LazyThreadSafetyMode.ExecutionAndPublication);
         }
 
         public Pair Pair { get; }
+        public MemberList MemberList { get; }
         public Binding[] Bindings { get; }
+        public PathBinding[] PathBindings { get; }
+        public HashSet<string> PathCoveredRootProperties { get; }
+        public HashSet<string> IgnoredSourceMembers { get; }
+        public ConstructorPlan? ConstructorPlan { get; }
+        public LambdaExpression? ConstructUsingExpression { get; }
+        public Delegate? ConstructUsingDelegate { get; }
+        public Delegate? TypeConverterDelegate { get; }
+        public byte TypeConverterArity { get; }
+        public object? TypeConverterInstance { get; }
+        public Type? TypeConverterType { get; }
+        public Action<object, object, ResolutionContext>[] BeforeMapActions { get; }
+        public Delegate[] TypedBeforeMapActions { get; }
+        public Type[] BeforeMapServiceTypes { get; }
         public Action<object, object, ResolutionContext>[] AfterMapActions { get; }
         public Delegate[] TypedAfterMapActions { get; }
+        public Type[] AfterMapServiceTypes { get; }
         public int DepthLimit { get; }
+        public bool AllowNullCollections { get; }
+        public bool AllowNullDestinationValues { get; }
+        public bool DisableCtorValidation { get; }
+        public Func<PropertyInfo, bool>? ShouldMapProperty { get; }
+
+        public bool HasTypeConverter =>
+            TypeConverterDelegate is not null || TypeConverterInstance is not null || TypeConverterType is not null;
+
+        public bool HasCustomConstruction =>
+            ConstructUsingExpression is not null || ConstructUsingDelegate is not null;
 
         public bool SupportsCompiledExecution => compiledLazy is not null;
 
@@ -105,10 +195,8 @@ public sealed class MapperConfiguration : IConfigurationProvider
         }
 
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
-        public Func<object, object?, bool, int, ResolutionContext, object?> GetOrCompileBoxed()
-        {
-            return Volatile.Read(ref fastBoxed) ?? compiledLazy!.Value.Boxed;
-        }
+        public Func<object, object?, bool, int, ResolutionContext, object?> GetOrCompileBoxed() =>
+            Volatile.Read(ref fastBoxed) ?? compiledLazy!.Value.Boxed;
 
         public void CompileEagerly()
         {
@@ -129,7 +217,7 @@ public sealed class MapperConfiguration : IConfigurationProvider
         ArgumentNullException.ThrowIfNull(configure);
         var builder = new ConfigurationBuilder();
         configure(builder);
-        builder.ApplyMapRules();
+        builder.PrepareDefinitions();
 
         var destSet = new HashSet<Type>(builder.Definitions.Count);
         foreach (var definition in builder.Definitions)
@@ -145,13 +233,42 @@ public sealed class MapperConfiguration : IConfigurationProvider
             var dstDetails = TypeDetails.Get(pair.Destination);
             var srcDetails = TypeDetails.Get(pair.Source);
 
+            var allowNullCollections = builder.EffectiveAllowNullCollections(definition);
+            var allowNullDestinationValues = builder.EffectiveAllowNullDestinationValues(definition);
+            var disableCtorMapping = builder.EffectiveDisableConstructorMapping(definition);
+            var shouldMapProperty = builder.EffectiveShouldMapProperty(definition);
+            var globalIgnores = builder.EffectiveGlobalIgnores(definition);
+
+            var ctorPlan = SelectConstructorPlan(definition, dstDetails, disableCtorMapping);
+
             var bindings = new Binding[dstDetails.WritableProperties.Length];
             for (var i = 0; i < dstDetails.WritableProperties.Length; i++)
             {
                 var target = dstDetails.WritableProperties[i];
-                var rule = Resolve(definition, srcDetails, target);
+                var hasExplicitMemberRule = definition.Rules.TryGetValue(target.Name, out var existingRule) &&
+                    (existingRule.HasProducer || existingRule.IsIgnored);
+                var coveredByCtor = ctorPlan is not null &&
+                    ctorPlan.CoveredProperties.Contains(target.Name) &&
+                    !hasExplicitMemberRule;
+
+                var rule = coveredByCtor
+                    ? null
+                    : Resolve(definition, srcDetails, target, globalIgnores, shouldMapProperty);
+
                 var mayUsePlan = MayTargetAnyPlan(target.PropertyType);
-                bindings[i] = new Binding(target, rule, mayUsePlan);
+                bindings[i] = new Binding(target, rule, mayUsePlan, coveredByCtor);
+            }
+
+            if (bindings.Length > 1)
+                bindings = bindings.OrderBy(b => b.Rule?.MappingOrder ?? 0).ToArray();
+
+            var pathBindings = new PathBinding[definition.PathRules.Count];
+            var pathRoots = new HashSet<string>(StringComparer.Ordinal);
+            for (var i = 0; i < definition.PathRules.Count; i++)
+            {
+                var pr = definition.PathRules[i];
+                pathBindings[i] = new PathBinding(pr.Path, pr.PathKey, pr.Rule, pr.PathCondition);
+                pathRoots.Add(pr.Path[0].Name);
             }
 
             if (definition.DepthLimit > 0)
@@ -160,10 +277,29 @@ public sealed class MapperConfiguration : IConfigurationProvider
             var plan = new MappingPlan(
                 this,
                 pair,
+                definition.MemberList,
                 bindings,
+                pathBindings,
+                pathRoots,
+                new HashSet<string>(definition.IgnoredSourceMembers, StringComparer.Ordinal),
+                ctorPlan,
+                definition.ConstructUsingExpression,
+                definition.ConstructUsingDelegate,
+                definition.TypeConverterDelegate,
+                definition.TypeConverterArity,
+                definition.TypeConverterInstance,
+                definition.TypeConverterType,
+                definition.BeforeMapActions.ToArray(),
+                definition.TypedBeforeMapActions.ToArray(),
+                definition.BeforeMapServiceTypes.ToArray(),
                 definition.AfterMapActions.ToArray(),
                 definition.TypedAfterMapActions.ToArray(),
-                definition.DepthLimit);
+                definition.AfterMapServiceTypes.ToArray(),
+                definition.DepthLimit,
+                allowNullCollections,
+                allowNullDestinationValues,
+                definition.DisableCtorValidationFlag,
+                shouldMapProperty);
 
             if (!planDict.TryAdd(pair, plan))
                 throw new AutoMapperConfigurationException($"Duplicate map: {pair}.");
@@ -178,6 +314,97 @@ public sealed class MapperConfiguration : IConfigurationProvider
 
         plans = planDict.ToFrozenDictionary(PairComparer.Instance);
         RequiresCallContext = anyMaxDepth;
+    }
+
+    private static ConstructorPlan? SelectConstructorPlan(
+        MapDefinition definition,
+        TypeDetails dstDetails,
+        bool disableCtorMapping)
+    {
+        if (definition.TypeConverterDelegate is not null ||
+            definition.TypeConverterInstance is not null ||
+            definition.TypeConverterType is not null ||
+            definition.ConstructUsingExpression is not null ||
+            definition.ConstructUsingDelegate is not null ||
+            disableCtorMapping)
+        {
+            return null;
+        }
+
+        if (dstDetails.CanConstructWithParameterlessCtor && definition.CtorParamRules.Count == 0)
+            return null;
+
+        ConstructorPlan? bestPartial = null;
+        foreach (var ctor in dstDetails.PublicConstructors)
+        {
+            var parameters = ctor.GetParameters();
+            if (parameters.Length == 0 && definition.CtorParamRules.Count == 0)
+                return null;
+
+            if (definition.CtorParamRules.Count > 0)
+            {
+                var allConfiguredFound = true;
+                foreach (var key in definition.CtorParamRules.Keys)
+                {
+                    if (!parameters.Any(p => string.Equals(p.Name, key, StringComparison.OrdinalIgnoreCase)))
+                    {
+                        allConfiguredFound = false;
+                        break;
+                    }
+                }
+                if (!allConfiguredFound) continue;
+            }
+
+            var args = new CtorArgBinding[parameters.Length];
+            var covered = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            var satisfied = true;
+            string? failure = null;
+
+            for (var i = 0; i < parameters.Length; i++)
+            {
+                var p = parameters[i];
+                var pName = p.Name ?? $"arg{i}";
+
+                if (definition.CtorParamRules.TryGetValue(pName, out var explicitCtor))
+                {
+                    var srcType = explicitCtor.SourceExpression?.ReturnType
+                        ?? explicitCtor.ContextualDelegate?.Method.ReturnType
+                        ?? p.ParameterType;
+                    args[i] = new CtorArgBinding(
+                        p, srcType, $"ctor({pName})",
+                        explicitCtor.SourceExpression, explicitCtor.ContextualDelegate,
+                        false, null);
+                    covered.Add(pName);
+                }
+                else if (FlatteningResolver.TryResolve(definition.Source, pName, ignoreCase: true) is { } flat)
+                {
+                    args[i] = new CtorArgBinding(
+                        p, flat.ResultType, $"ctor({pName}) <- {flat.Description}",
+                        flat.Lambda, null, false, null);
+                    covered.Add(pName);
+                }
+                else if (p.HasDefaultValue)
+                {
+                    args[i] = new CtorArgBinding(
+                        p, p.ParameterType, $"ctor({pName} = default)",
+                        null, null, true, p.DefaultValue);
+                    covered.Add(pName);
+                }
+                else
+                {
+                    satisfied = false;
+                    failure ??= $"{definition.Source.Name} -> {definition.Destination.Name}: constructor parameter '{pName}' on {definition.Destination.Name} cannot be mapped.";
+                }
+            }
+
+            var candidate = new ConstructorPlan(ctor, args, covered, satisfied, failure);
+            if (satisfied)
+                return candidate;
+
+            bestPartial ??= candidate;
+        }
+
+        return bestPartial;
     }
 
     private bool MayTargetAnyPlan(Type targetType)
@@ -218,16 +445,101 @@ public sealed class MapperConfiguration : IConfigurationProvider
         return false;
     }
 
-    private static MemberRule? Resolve(MapDefinition definition, TypeDetails sourceDetails, PropertyInfo target)
+    private static MemberRule? Resolve(
+        MapDefinition definition,
+        TypeDetails sourceDetails,
+        PropertyInfo target,
+        IReadOnlyList<string> globalIgnores,
+        Func<PropertyInfo, bool>? shouldMapProperty)
     {
+        MemberRule? modifierOnlyRule = null;
         if (definition.Rules.TryGetValue(target.Name, out var rule))
-            return rule;
+        {
+            if (rule.IsIgnored || rule.HasProducer)
+                return rule;
+            modifierOnlyRule = rule;
+        }
 
-        if (!sourceDetails.ReadablePropertyMap.TryGetValue(target.Name, out var source))
-            return null;
+        for (var i = 0; i < globalIgnores.Count; i++)
+        {
+            if (target.Name.StartsWith(globalIgnores[i], StringComparison.Ordinal))
+            {
+                return new MemberRule
+                {
+                    ProducerKind = MemberProducerKind.Ignored,
+                    SourceType = typeof(void),
+                    Description = "ignored",
+                    Read = null
+                };
+            }
+        }
 
-        return new(source.PropertyType, source.Name,
-            (value, _, _, _) => source.GetValue(value), ConventionSource: source);
+        if (shouldMapProperty is not null && !shouldMapProperty(target))
+        {
+            return new MemberRule
+            {
+                ProducerKind = MemberProducerKind.Ignored,
+                SourceType = typeof(void),
+                Description = "ignored",
+                Read = null
+            };
+        }
+
+        MemberRule? resolved = null;
+        if (sourceDetails.ReadablePropertyMap.TryGetValue(target.Name, out var directSource))
+        {
+            if (shouldMapProperty is null || shouldMapProperty(directSource))
+            {
+                resolved = new MemberRule
+                {
+                    ProducerKind = MemberProducerKind.Convention,
+                    SourceType = directSource.PropertyType,
+                    Description = directSource.Name,
+                    ConventionSource = directSource,
+                    Read = (value, _, _, _) => directSource.GetValue(value)
+                };
+            }
+        }
+        else if (FlatteningResolver.TryResolve(definition.Source, target.Name) is { } flattened)
+        {
+            if (flattened.Chain.Length == 1 && flattened.Chain[0] is PropertyInfo singleProp)
+            {
+                if (shouldMapProperty is null || shouldMapProperty(singleProp))
+                {
+                    resolved = new MemberRule
+                    {
+                        ProducerKind = MemberProducerKind.Convention,
+                        SourceType = singleProp.PropertyType,
+                        Description = singleProp.Name,
+                        ConventionSource = singleProp,
+                        FlattenedChain = flattened.Chain,
+                        Read = (value, _, _, _) => singleProp.GetValue(value)
+                    };
+                }
+            }
+            else
+            {
+                var compiled = flattened.Lambda.Compile();
+                resolved = new MemberRule
+                {
+                    ProducerKind = MemberProducerKind.Expression,
+                    SourceType = flattened.ResultType,
+                    Description = flattened.Description,
+                    SourceExpression = flattened.Lambda,
+                    FlattenedChain = flattened.Chain,
+                    Read = (value, _, _, _) =>
+                    {
+                        try { return compiled.DynamicInvoke(value); }
+                        catch (TargetInvocationException tie) when (tie.InnerException is NullReferenceException) { return null; }
+                    }
+                };
+            }
+        }
+
+        if (resolved is not null && modifierOnlyRule is not null)
+            resolved.CopyModifiersFrom(modifierOnlyRule);
+
+        return resolved;
     }
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
@@ -248,12 +560,41 @@ public sealed class MapperConfiguration : IConfigurationProvider
     {
         var pair = new Pair(typeof(TSource), typeof(TDestination));
         if (!TryPlan(pair, out var plan)) throw new AutoMapperConfigurationException($"No map for {pair}.");
-        return string.Join(Environment.NewLine, plan.Bindings.Select(b => b.Rule switch
+
+        var lines = new List<string>(plan.Bindings.Length + plan.PathBindings.Length + 2);
+        if (plan.HasTypeConverter)
+            lines.Add($"{pair}: custom type converter");
+        else if (plan.HasCustomConstruction)
+            lines.Add($"{pair}: custom construction");
+        else if (plan.ConstructorPlan is { } cp)
         {
-            null => $"{b.Target.Name}: unmapped — use ForMember with MapFrom or Ignore.",
-            { Read: null } => $"{b.Target.Name}: ignored",
-            var rule => $"{b.Target.Name} <- {rule.Description}"
-        }));
+            foreach (var arg in cp.Arguments)
+                lines.Add(arg.Description);
+        }
+
+        foreach (var b in plan.Bindings)
+        {
+            if (b.CoveredByConstructor)
+            {
+                lines.Add($"{b.Target.Name} <- ctor({b.Target.Name})");
+                continue;
+            }
+            lines.Add(b.Rule switch
+            {
+                null => $"{b.Target.Name}: unmapped — use ForMember with MapFrom or Ignore.",
+                { IsIgnored: true } => $"{b.Target.Name}: ignored",
+                var rule => $"{b.Target.Name} <- {rule.Description}"
+            });
+        }
+
+        foreach (var p in plan.PathBindings)
+        {
+            lines.Add(p.Rule.IsIgnored
+                ? $"{p.PathKey}: ignored"
+                : $"{p.PathKey} <- {p.Rule.Description}");
+        }
+
+        return string.Join(Environment.NewLine, lines);
     }
 
     /// <inheritdoc />
@@ -262,18 +603,114 @@ public sealed class MapperConfiguration : IConfigurationProvider
         var problems = new List<string>();
         foreach (var (pair, plan) in plans)
         {
+            if (plan.HasTypeConverter)
+                continue;
+
             var dstDetails = TypeDetails.Get(pair.Destination);
-            if (!dstDetails.CanConstructWithParameterlessCtor)
-                problems.Add($"{pair}: a concrete destination with a public parameterless constructor is required.");
-            foreach (var (target, rule, _) in plan.Bindings)
+
+            if (!plan.HasCustomConstruction)
             {
+                if (plan.ConstructorPlan is { } cp)
+                {
+                    if (!cp.IsSatisfied && !plan.DisableCtorValidation)
+                        problems.Add(cp.FailureReason ?? $"{pair}: constructor parameters could not be mapped.");
+                }
+                else if (!dstDetails.CanConstructWithParameterlessCtor)
+                {
+                    problems.Add($"{pair}: a concrete destination with a public parameterless constructor is required.");
+                }
+            }
+
+            if (plan.MemberList == MemberList.None)
+                continue;
+
+            if (plan.MemberList == MemberList.Source)
+            {
+                var mappedSources = CollectMappedSourceNames(plan);
+                foreach (var srcProp in TypeDetails.Get(pair.Source).ReadableProperties)
+                {
+                    if (plan.IgnoredSourceMembers.Contains(srcProp.Name))
+                        continue;
+                    if (plan.ShouldMapProperty is not null && !plan.ShouldMapProperty(srcProp))
+                        continue;
+                    if (!mappedSources.Contains(srcProp.Name))
+                        problems.Add($"{pair}: unmapped source member {srcProp.Name}; use ForSourceMember with DoNotValidate or map it.");
+                }
+                continue;
+            }
+
+            foreach (var binding in plan.Bindings)
+            {
+                var target = binding.Target;
+                var rule = binding.Rule;
+                if (binding.CoveredByConstructor)
+                    continue;
                 if (rule is null)
-                    problems.Add($"{pair}.{target.Name}: unmapped; use ForMember with MapFrom or Ignore.");
-                else if (rule.Read is not null && !rule.UsesRuntimeType && !CanMap(rule.SourceType, target.PropertyType))
+                {
+                    if (!plan.PathCoveredRootProperties.Contains(target.Name))
+                        problems.Add($"{pair}.{target.Name}: unmapped; use ForMember with MapFrom or Ignore.");
+                }
+                else if (!rule.IsIgnored && !rule.UsesRuntimeType &&
+                    rule.ProducerKind is not (MemberProducerKind.ValueResolver or MemberProducerKind.MemberValueResolver or MemberProducerKind.ValueConverter) &&
+                    !CanMap(rule.SourceType, target.PropertyType))
+                {
                     problems.Add($"{pair}.{target.Name}: no conversion from {rule.SourceType.Name} to {target.PropertyType.Name}; configure a map or use MapFrom.");
+                }
             }
         }
         if (problems.Count > 0) throw new AutoMapperConfigurationException(string.Join(Environment.NewLine, problems));
+    }
+
+    private static HashSet<string> CollectMappedSourceNames(MappingPlan plan)
+    {
+        var names = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+
+        if (plan.ConstructorPlan is { } cp)
+        {
+            foreach (var arg in cp.Arguments)
+            {
+                if (arg.SourceExpression is not null)
+                    CollectExpressionMembers(arg.SourceExpression, names);
+            }
+        }
+
+        foreach (var b in plan.Bindings)
+        {
+            if (b.CoveredByConstructor)
+            {
+                names.Add(b.Target.Name);
+                continue;
+            }
+            if (b.Rule is not { } rule) continue;
+            if (rule.ConventionSource is { } cs) names.Add(cs.Name);
+            if (rule.FlattenedChain is { Length: > 0 } chain) names.Add(chain[0].Name);
+            if (rule.SourceMemberName is not null) names.Add(rule.SourceMemberName.Split('.')[0]);
+            if (rule.SourceExpression is not null) CollectExpressionMembers(rule.SourceExpression, names);
+        }
+
+        foreach (var p in plan.PathBindings)
+        {
+            if (p.Rule.SourceExpression is not null)
+                CollectExpressionMembers(p.Rule.SourceExpression, names);
+        }
+
+        return names;
+    }
+
+    private static void CollectExpressionMembers(LambdaExpression lambda, HashSet<string> names)
+    {
+        var visitor = new RootMemberCollector(lambda.Parameters[0], names);
+        visitor.Visit(lambda.Body);
+    }
+
+    private sealed class RootMemberCollector(ParameterExpression rootParam, HashSet<string> names) : ExpressionVisitor
+    {
+        protected override Expression VisitMember(MemberExpression node)
+        {
+            if (node.Expression == rootParam)
+                names.Add(node.Member.Name);
+            return base.VisitMember(node);
+        }
     }
 
     private bool CanMap(Type source, Type destination)
