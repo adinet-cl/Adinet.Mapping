@@ -2,11 +2,43 @@ using System.Runtime.CompilerServices;
 
 namespace AutoMapper;
 
+/// <summary>Key identifying a source object instance and target type for reference preservation.</summary>
+public readonly struct ContextCacheKey(object source, Type destinationType) : IEquatable<ContextCacheKey>
+{
+    /// <summary>Source object reference.</summary>
+    public object Source { get; } = source;
+
+    /// <summary>Destination CLR type.</summary>
+    public Type DestinationType { get; } = destinationType;
+
+    /// <inheritdoc />
+    public bool Equals(ContextCacheKey other) =>
+        ReferenceEquals(Source, other.Source) && ReferenceEquals(DestinationType, other.DestinationType);
+
+    /// <inheritdoc />
+    public override bool Equals(object? obj) => obj is ContextCacheKey other && Equals(other);
+
+    /// <inheritdoc />
+    public override int GetHashCode() =>
+        HashCode.Combine(RuntimeHelpers.GetHashCode(Source), RuntimeHelpers.GetHashCode(DestinationType));
+}
+
 /// <summary>Per-mapping operation options passed to a <c>Map</c> call.</summary>
 public interface IMappingOperationOptions<TSource, TDestination>
 {
     /// <summary>Arbitrary key-value items shared with contextual resolvers and actions during this call.</summary>
     Dictionary<string, object> Items { get; }
+
+    /// <summary>Gets or sets arbitrary per-call state exposed on <see cref="ResolutionContext.State"/>.</summary>
+    object? State
+    {
+        get => throw new NotSupportedException("State is not supported on this options instance.");
+        set => throw new NotSupportedException("State is not supported on this options instance.");
+    }
+
+    /// <summary>Overrides the service factory used for resolvers and converters during this call.</summary>
+    void ConstructServicesUsing(Func<Type, object> constructor) =>
+        throw new NotSupportedException("ConstructServicesUsing is not supported on this options instance.");
 
     /// <summary>Registers an action executed before member mapping for this call.</summary>
     void BeforeMap(Action<TSource, TDestination> beforeFunction) =>
@@ -20,8 +52,16 @@ public interface IMappingOperationOptions<TSource, TDestination>
 internal sealed class OperationOptions<TSource, TDestination> : IMappingOperationOptions<TSource, TDestination>
 {
     public Dictionary<string, object> Items { get; } = new();
+    public object? State { get; set; }
+    public Func<Type, object>? ServiceCtor { get; private set; }
     public Action<object?, object?>? BeforeMapAction { get; private set; }
     public Action<object?, object?>? AfterMapAction { get; private set; }
+
+    public void ConstructServicesUsing(Func<Type, object> constructor)
+    {
+        ArgumentNullException.ThrowIfNull(constructor);
+        ServiceCtor = constructor;
+    }
 
     public void BeforeMap(Action<TSource, TDestination> beforeFunction)
     {
@@ -42,28 +82,46 @@ public sealed class ResolutionContext
     private readonly Dictionary<string, object>? items;
     private readonly Action<object?, object?>? perCallBeforeMap;
     private readonly Action<object?, object?>? perCallAfterMap;
+    private readonly IMapper? mapper;
+    private readonly bool isImmutableDefault;
     private DepthSlot slot0, slot1, slot2, slot3;
     private Dictionary<object, int>? overflowDepths;
+    private Dictionary<ContextCacheKey, object>? instanceCache;
 
     internal ResolutionContext(
         Dictionary<string, object>? items,
         Func<Type, object>? serviceCtor = null,
         Action<object?, object?>? perCallBeforeMap = null,
-        Action<object?, object?>? perCallAfterMap = null)
+        Action<object?, object?>? perCallAfterMap = null,
+        IMapper? mapper = null,
+        object? state = null,
+        bool isImmutableDefault = false)
     {
         this.items = items;
         ServiceCtor = serviceCtor ?? DefaultServiceCtor;
         this.perCallBeforeMap = perCallBeforeMap;
         this.perCallAfterMap = perCallAfterMap;
+        this.mapper = mapper;
+        State = state;
+        this.isImmutableDefault = isImmutableDefault;
     }
 
     internal static Func<Type, object> DefaultServiceCtor { get; } =
         static type => Activator.CreateInstance(type)
             ?? throw new AutoMapperMappingException($"Cannot instantiate {type.Name}.");
 
-    internal static ResolutionContext WithoutOptions { get; } = new(null);
+    internal static ResolutionContext WithoutOptions { get; } = new(null, isImmutableDefault: true);
 
     internal Func<Type, object> ServiceCtor { get; }
+
+    /// <summary>Gets the optional state object supplied via <see cref="IMappingOperationOptions{TSource, TDestination}.State"/>.</summary>
+    public object? State { get; }
+
+    /// <summary>Gets the <see cref="IMapper"/> executing the current mapping call.</summary>
+    public IMapper Mapper => mapper ?? throw new InvalidOperationException("ResolutionContext is not bound to an IMapper instance.");
+
+    /// <summary>Gets the per-call object instance cache used when <c>PreserveReferences</c> is enabled.</summary>
+    public Dictionary<ContextCacheKey, object> InstanceCache => instanceCache ??= new Dictionary<ContextCacheKey, object>();
 
     internal bool HasPerCallBeforeMap => perCallBeforeMap is not null;
     internal bool HasPerCallAfterMap => perCallAfterMap is not null;
@@ -78,7 +136,20 @@ public sealed class ResolutionContext
     internal object CreateService(Type type) => ServiceCtor(type);
 
     internal static ResolutionContext EnsureMutable(ResolutionContext context) =>
-        ReferenceEquals(context, WithoutOptions) ? new ResolutionContext(null, context.ServiceCtor) : context;
+        context.isImmutableDefault
+            ? new ResolutionContext(null, context.ServiceCtor, mapper: context.mapper, state: context.State)
+            : context;
+
+    internal bool TryGetCached(object source, Type destinationType, out object? cached)
+    {
+        if (instanceCache is not null)
+            return instanceCache.TryGetValue(new ContextCacheKey(source, destinationType), out cached);
+        cached = null;
+        return false;
+    }
+
+    internal void CacheDestination(object source, Type destinationType, object destination) =>
+        InstanceCache[new ContextCacheKey(source, destinationType)] = destination;
 
     /// <summary>Gets the per-call items configured via <see cref="IMappingOperationOptions{TSource, TDestination}"/>.</summary>
     public Dictionary<string, object> Items => items ?? throw new InvalidOperationException(

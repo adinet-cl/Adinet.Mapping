@@ -23,6 +23,12 @@ internal static class CompiledPlanBuilder
     private static readonly MethodInfo EnsureMutableMethod =
         typeof(ResolutionContext).GetMethod(nameof(ResolutionContext.EnsureMutable), BindingFlags.NonPublic | BindingFlags.Static)!;
 
+    private static readonly MethodInfo TryGetCachedMethod =
+        typeof(ResolutionContext).GetMethod(nameof(ResolutionContext.TryGetCached), BindingFlags.NonPublic | BindingFlags.Instance)!;
+
+    private static readonly MethodInfo CacheDestinationMethod =
+        typeof(ResolutionContext).GetMethod(nameof(ResolutionContext.CacheDestination), BindingFlags.NonPublic | BindingFlags.Instance)!;
+
     private static readonly MethodInfo TryEnterDepthMethod =
         typeof(ResolutionContext).GetMethod(nameof(ResolutionContext.TryEnterDepth), BindingFlags.NonPublic | BindingFlags.Instance)!;
 
@@ -108,11 +114,33 @@ internal static class CompiledPlanBuilder
 
         var localVars = new List<ParameterExpression> { targetVar };
         var bodyStatements = new List<Expression>();
+        var preserveRefs = plan.PreserveReferences && !pair.Source.IsValueType && !pair.Destination.IsValueType;
+        var returnLabel = Expression.Label(pair.Destination);
+        var needsReturnLabel = plan.DepthLimit > 0 || preserveRefs;
+
+        if (plan.DepthLimit > 0 || preserveRefs)
+            bodyStatements.Add(Expression.Assign(contextParam, Expression.Call(EnsureMutableMethod, contextParam)));
+
+        if (preserveRefs)
+        {
+            var cachedObjVar = Expression.Variable(typeof(object), "cached");
+            localVars.Add(cachedObjVar);
+            var hitCheck = Expression.AndAlso(
+                Expression.Not(hasExistingParam),
+                Expression.Call(
+                    contextParam,
+                    TryGetCachedMethod,
+                    Expression.Convert(sourceParam, typeof(object)),
+                    Expression.Constant(pair.Destination, typeof(Type)),
+                    cachedObjVar));
+            bodyStatements.Add(Expression.IfThen(
+                hitCheck,
+                Expression.Return(returnLabel, Expression.Convert(cachedObjVar, pair.Destination))));
+        }
 
         if (plan.DepthLimit > 0)
         {
             localVars.Add(atLimitVar);
-            bodyStatements.Add(Expression.Assign(contextParam, Expression.Call(EnsureMutableMethod, contextParam)));
 
             var enteredOk = Expression.Call(
                 contextParam,
@@ -121,7 +149,6 @@ internal static class CompiledPlanBuilder
                 Expression.Constant(plan.DepthLimit),
                 atLimitVar);
 
-            var returnLabel = Expression.Label(pair.Destination);
             bodyStatements.Add(Expression.IfThen(
                 Expression.Not(enteredOk),
                 Expression.Return(returnLabel, Expression.Default(pair.Destination))));
@@ -131,7 +158,7 @@ internal static class CompiledPlanBuilder
                 Expression.Assign(depthParam, Expression.Constant(0))
             };
             AppendPlanBody(configuration, plan, pair, sourceParam, existingParam, hasExistingParam,
-                depthParam, contextParam, targetVar, atLimitVar, hasDepthLimit: true, innerStatements);
+                depthParam, contextParam, targetVar, atLimitVar, hasDepthLimit: true, preserveRefs, innerStatements);
 
             bodyStatements.Add(Expression.TryFinally(
                 Expression.Block(innerStatements),
@@ -145,8 +172,8 @@ internal static class CompiledPlanBuilder
                 Expression.Call(ThrowDepthExceededMethod)));
 
             AppendPlanBody(configuration, plan, pair, sourceParam, existingParam, hasExistingParam,
-                depthParam, contextParam, targetVar, atLimitVar, hasDepthLimit: false, bodyStatements);
-            bodyStatements.Add(targetVar);
+                depthParam, contextParam, targetVar, atLimitVar, hasDepthLimit: false, preserveRefs, bodyStatements);
+            bodyStatements.Add(needsReturnLabel ? Expression.Label(returnLabel, targetVar) : targetVar);
         }
 
         var delegateType = typeof(Func<,,,,,>).MakeGenericType(
@@ -169,6 +196,7 @@ internal static class CompiledPlanBuilder
         ParameterExpression targetVar,
         ParameterExpression atLimitVar,
         bool hasDepthLimit,
+        bool preserveRefs,
         List<Expression> statements)
     {
         if (plan.HasTypeConverter)
@@ -183,6 +211,15 @@ internal static class CompiledPlanBuilder
             statements.Add(Expression.Assign(targetVar, initialTarget));
             AppendBeforeMapActions(plan, pair, sourceParam, targetVar, depthParam, contextParam, statements);
             statements.Add(Expression.Assign(targetVar, BuildTypeConverterCall(plan, pair, sourceParam, targetVar, contextParam)));
+            if (preserveRefs)
+            {
+                statements.Add(Expression.IfThen(
+                    Expression.NotEqual(targetVar, Expression.Constant(null, pair.Destination)),
+                    Expression.Call(contextParam, CacheDestinationMethod,
+                        Expression.Convert(sourceParam, typeof(object)),
+                        Expression.Constant(pair.Destination, typeof(Type)),
+                        Expression.Convert(targetVar, typeof(object)))));
+            }
             AppendAfterMapActions(plan, pair, sourceParam, targetVar, depthParam, contextParam, statements);
             return;
         }
@@ -195,6 +232,16 @@ internal static class CompiledPlanBuilder
         statements.Add(Expression.Assign(
             targetVar,
             Expression.Condition(useExistingCondition, existingParam, constructNew)));
+
+        if (preserveRefs)
+        {
+            statements.Add(Expression.Call(
+                contextParam,
+                CacheDestinationMethod,
+                Expression.Convert(sourceParam, typeof(object)),
+                Expression.Constant(pair.Destination, typeof(Type)),
+                Expression.Convert(targetVar, typeof(object))));
+        }
 
         AppendBeforeMapActions(plan, pair, sourceParam, targetVar, depthParam, contextParam, statements);
 
@@ -374,7 +421,7 @@ internal static class CompiledPlanBuilder
         {
             if (i < plan.TypedBeforeMapActions.Length && plan.TypedBeforeMapActions[i] is { } typedAction)
             {
-                statements.Add(Expression.Invoke(Expression.Constant(typedAction), sourceParam, targetVar, contextParam));
+                statements.Add(InvokeDelegateConverted(typedAction, sourceParam, targetVar, contextParam));
             }
             else
             {
@@ -389,10 +436,16 @@ internal static class CompiledPlanBuilder
 
         foreach (var serviceType in plan.BeforeMapServiceTypes)
         {
-            var actionInterface = typeof(IMappingAction<,>).MakeGenericType(pair.Source, pair.Destination);
+            var actionInterface = GetActionInterface(serviceType, pair);
             var processMethod = actionInterface.GetMethod(nameof(IMappingAction<object, object>.Process))!;
             var svc = Expression.Convert(Expression.Call(contextParam, CreateServiceTypeMethod, Expression.Constant(serviceType)), actionInterface);
-            statements.Add(Expression.Call(svc, processMethod, sourceParam, targetVar, contextParam));
+            var pTypes = processMethod.GetParameters();
+            statements.Add(Expression.Call(
+                svc,
+                processMethod,
+                ConvertIfNeeded(sourceParam, pTypes[0].ParameterType),
+                ConvertIfNeeded(targetVar, pTypes[1].ParameterType),
+                contextParam));
         }
     }
 
@@ -409,7 +462,7 @@ internal static class CompiledPlanBuilder
         {
             if (i < plan.TypedAfterMapActions.Length && plan.TypedAfterMapActions[i] is { } typedAction)
             {
-                statements.Add(Expression.Invoke(Expression.Constant(typedAction), sourceParam, targetVar, contextParam));
+                statements.Add(InvokeDelegateConverted(typedAction, sourceParam, targetVar, contextParam));
             }
             else
             {
@@ -424,10 +477,16 @@ internal static class CompiledPlanBuilder
 
         foreach (var serviceType in plan.AfterMapServiceTypes)
         {
-            var actionInterface = typeof(IMappingAction<,>).MakeGenericType(pair.Source, pair.Destination);
+            var actionInterface = GetActionInterface(serviceType, pair);
             var processMethod = actionInterface.GetMethod(nameof(IMappingAction<object, object>.Process))!;
             var svc = Expression.Convert(Expression.Call(contextParam, CreateServiceTypeMethod, Expression.Constant(serviceType)), actionInterface);
-            statements.Add(Expression.Call(svc, processMethod, sourceParam, targetVar, contextParam));
+            var pTypes = processMethod.GetParameters();
+            statements.Add(Expression.Call(
+                svc,
+                processMethod,
+                ConvertIfNeeded(sourceParam, pTypes[0].ParameterType),
+                ConvertIfNeeded(targetVar, pTypes[1].ParameterType),
+                contextParam));
         }
 
         statements.Add(Expression.IfThen(
@@ -701,10 +760,10 @@ internal static class CompiledPlanBuilder
         {
             Expression invoke = pre.Kind switch
             {
-                PreConditionKind.Ctx => Expression.Invoke(Expression.Constant(pre.Predicate), contextParam),
-                PreConditionKind.Src => Expression.Invoke(Expression.Constant(pre.Predicate), sourceParam),
-                PreConditionKind.SrcCtx => Expression.Invoke(Expression.Constant(pre.Predicate), sourceParam, contextParam),
-                PreConditionKind.SrcDstCtx => Expression.Invoke(Expression.Constant(pre.Predicate), sourceParam, targetVar, contextParam),
+                PreConditionKind.Ctx => InvokeDelegateConverted(pre.Predicate, contextParam),
+                PreConditionKind.Src => InvokeDelegateConverted(pre.Predicate, sourceParam),
+                PreConditionKind.SrcCtx => InvokeDelegateConverted(pre.Predicate, sourceParam, contextParam),
+                PreConditionKind.SrcDstCtx => InvokeDelegateConverted(pre.Predicate, sourceParam, targetVar, contextParam),
                 _ => Expression.Constant(true)
             };
             combined = combined is null ? invoke : Expression.AndAlso(combined, invoke);
@@ -733,16 +792,16 @@ internal static class CompiledPlanBuilder
 
             Expression invoke = cond.Kind switch
             {
-                ConditionKind.Src => Expression.Invoke(Expression.Constant(cond.Predicate), sourceParam),
-                ConditionKind.SrcDst => Expression.Invoke(Expression.Constant(cond.Predicate), sourceParam, targetVar),
-                ConditionKind.SrcDstMember => Expression.Invoke(
-                    Expression.Constant(cond.Predicate),
+                ConditionKind.Src => InvokeDelegateConverted(cond.Predicate, sourceParam),
+                ConditionKind.SrcDst => InvokeDelegateConverted(cond.Predicate, sourceParam, targetVar),
+                ConditionKind.SrcDstMember => InvokeDelegateConverted(
+                    cond.Predicate,
                     sourceParam, targetVar, CastArg(candVar, cond.DeclaredMemberType)),
-                ConditionKind.SrcDstMemberDestMember => Expression.Invoke(
-                    Expression.Constant(cond.Predicate),
+                ConditionKind.SrcDstMemberDestMember => InvokeDelegateConverted(
+                    cond.Predicate,
                     sourceParam, targetVar, CastArg(candVar, cond.DeclaredMemberType), CurrentDest()),
-                ConditionKind.SrcDstMemberDestMemberCtx => Expression.Invoke(
-                    Expression.Constant(cond.Predicate),
+                ConditionKind.SrcDstMemberDestMemberCtx => InvokeDelegateConverted(
+                    cond.Predicate,
                     sourceParam, targetVar, CastArg(candVar, cond.DeclaredMemberType), CurrentDest(), contextParam),
                 _ => Expression.Constant(true)
             };
@@ -773,7 +832,7 @@ internal static class CompiledPlanBuilder
         {
             if (rule.ContextualResolverArity == 2)
             {
-                var invoke2 = Expression.Invoke(Expression.Constant(typedResolver), sourceParam, targetVar);
+                var invoke2 = InvokeDelegateConverted(typedResolver, sourceParam, targetVar);
                 return invoke2.Type == rule.SourceType ? invoke2 : Expression.Convert(invoke2, rule.SourceType);
             }
 
@@ -783,18 +842,22 @@ internal static class CompiledPlanBuilder
 
             if (rule.ContextualResolverArity == 3)
             {
-                var invoke3 = Expression.Invoke(Expression.Constant(typedResolver), sourceParam, targetVar, currentVal);
+                var invoke3 = InvokeDelegateConverted(typedResolver, sourceParam, targetVar, currentVal);
                 return invoke3.Type == rule.SourceType ? invoke3 : Expression.Convert(invoke3, rule.SourceType);
             }
 
-            var invoke4 = Expression.Invoke(Expression.Constant(typedResolver), sourceParam, targetVar, currentVal, contextParam);
+            var invoke4 = InvokeDelegateConverted(typedResolver, sourceParam, targetVar, currentVal, contextParam);
             return invoke4.Type == rule.SourceType ? invoke4 : Expression.Convert(invoke4, rule.SourceType);
         }
 
         if (rule.ProducerKind == MemberProducerKind.ValueResolver)
         {
-            var resolverInterface = typeof(IValueResolver<,,>).MakeGenericType(pair.Source, pair.Destination, targetProp.PropertyType);
+            var resolverInterface = GetClosedInterface(
+                rule.ResolverOrConverterInstance?.GetType() ?? rule.ResolverOrConverterType!,
+                typeof(IValueResolver<,,>))
+                ?? typeof(IValueResolver<,,>).MakeGenericType(pair.Source, pair.Destination, targetProp.PropertyType);
             var resolveMethod = resolverInterface.GetMethod(nameof(IValueResolver<object, object, object>.Resolve))!;
+            var pTypes = resolveMethod.GetParameters();
             var instanceExpr = rule.ResolverOrConverterInstance is { } inst
                 ? (Expression)Expression.Constant(inst, resolverInterface)
                 : Expression.Convert(
@@ -803,7 +866,13 @@ internal static class CompiledPlanBuilder
             var currentVal = targetProp.GetMethod is not null
                 ? (Expression)Expression.Property(targetVar, targetProp)
                 : Expression.Default(targetProp.PropertyType);
-            return Expression.Call(instanceExpr, resolveMethod, sourceParam, targetVar, currentVal, contextParam);
+            return Expression.Call(
+                instanceExpr,
+                resolveMethod,
+                ConvertIfNeeded(sourceParam, pTypes[0].ParameterType),
+                ConvertIfNeeded(targetVar, pTypes[1].ParameterType),
+                ConvertIfNeeded(currentVal, pTypes[2].ParameterType),
+                contextParam);
         }
 
         if (rule.ProducerKind == MemberProducerKind.MemberValueResolver)
@@ -1175,6 +1244,32 @@ internal static class CompiledPlanBuilder
                     return (args[0], args[1]);
                 }
             }
+        }
+        return null;
+    }
+
+    private static Expression ConvertIfNeeded(Expression expr, Type targetType) =>
+        expr.Type == targetType ? expr : Expression.Convert(expr, targetType);
+
+    private static Expression InvokeDelegateConverted(Delegate del, params Expression[] args)
+    {
+        var pInfos = del.GetType().GetMethod("Invoke")!.GetParameters();
+        var converted = new Expression[args.Length];
+        for (var i = 0; i < args.Length; i++)
+            converted[i] = ConvertIfNeeded(args[i], pInfos[i].ParameterType);
+        return Expression.Invoke(Expression.Constant(del), converted);
+    }
+
+    private static Type GetActionInterface(Type serviceType, Pair pair) =>
+        GetClosedInterface(serviceType, typeof(IMappingAction<,>))
+        ?? typeof(IMappingAction<,>).MakeGenericType(pair.Source, pair.Destination);
+
+    private static Type? GetClosedInterface(Type type, Type openGenericInterface)
+    {
+        foreach (var iface in type.GetInterfaces())
+        {
+            if (iface.IsGenericType && iface.GetGenericTypeDefinition() == openGenericInterface)
+                return iface;
         }
         return null;
     }

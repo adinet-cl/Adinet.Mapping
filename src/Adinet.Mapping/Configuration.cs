@@ -4,6 +4,37 @@ using AutoMapper.Configuration;
 
 namespace AutoMapper;
 
+/// <summary>Configures maps and conventions inside a profile or root configuration.</summary>
+public interface IProfileExpression
+{
+    /// <summary>Gets or sets whether null source collections map to null instead of empty collections.</summary>
+    bool? AllowNullCollections { get; set; }
+
+    /// <summary>Gets or sets whether null source properties propagate as null.</summary>
+    bool? AllowNullDestinationValues { get; set; }
+
+    /// <summary>Gets or sets a predicate filtering which properties participate in convention mapping.</summary>
+    Func<PropertyInfo, bool>? ShouldMapProperty { get; set; }
+
+    /// <summary>Creates a mapping configuration between <typeparamref name="TSource"/> and <typeparamref name="TDestination"/>.</summary>
+    IMappingExpression<TSource, TDestination> CreateMap<TSource, TDestination>();
+
+    /// <summary>Creates a mapping configuration specifying which <see cref="MemberList"/> to validate.</summary>
+    IMappingExpression<TSource, TDestination> CreateMap<TSource, TDestination>(MemberList memberList);
+
+    /// <summary>Creates a non-generic mapping configuration.</summary>
+    IMappingExpression CreateMap(Type sourceType, Type destinationType);
+
+    /// <summary>Creates a non-generic mapping configuration specifying which <see cref="MemberList"/> to validate.</summary>
+    IMappingExpression CreateMap(Type sourceType, Type destinationType, MemberList memberList);
+
+    /// <summary>Disables automatic constructor mapping for maps defined in this profile.</summary>
+    void DisableConstructorMapping();
+
+    /// <summary>Ignores destination properties whose names start with <paramref name="propertyNameStartingWith"/>.</summary>
+    void AddGlobalIgnore(string propertyNameStartingWith);
+}
+
 /// <summary>Configures profiles, maps, and assembly scanning for a <see cref="MapperConfiguration"/>.</summary>
 public interface IMapperConfigurationExpression
 {
@@ -35,15 +66,59 @@ public interface IMapperConfigurationExpression
     IMappingExpression<TSource, TDestination> CreateMap<TSource, TDestination>(MemberList memberList) =>
         throw new NotSupportedException("This configuration does not support MemberList selection.");
 
+    /// <summary>Creates a non-generic mapping configuration.</summary>
+    IMappingExpression CreateMap(Type sourceType, Type destinationType) =>
+        throw new NotSupportedException("This configuration does not support non-generic CreateMap.");
+
+    /// <summary>Creates a non-generic mapping configuration specifying which <see cref="MemberList"/> to validate.</summary>
+    IMappingExpression CreateMap(Type sourceType, Type destinationType, MemberList memberList) =>
+        throw new NotSupportedException("This configuration does not support non-generic CreateMap.");
+
     /// <summary>Registers a <typeparamref name="TProfile"/> instance.</summary>
     void AddProfile<TProfile>() where TProfile : Profile, new();
 
     /// <summary>Registers an existing <see cref="Profile"/> instance.</summary>
     void AddProfile(Profile profile);
 
+    /// <summary>Instantiates and registers a profile of the specified <paramref name="profileType"/>.</summary>
+    void AddProfile(Type profileType) =>
+        throw new NotSupportedException("This configuration does not support AddProfile(Type).");
+
+    /// <summary>Registers multiple <see cref="Profile"/> instances.</summary>
+    void AddProfiles(IEnumerable<Profile> profiles) =>
+        throw new NotSupportedException("This configuration does not support AddProfiles.");
+
     /// <summary>Scans the given assemblies for concrete <see cref="Profile"/> types.</summary>
     void AddMaps(params Assembly[] assembliesToScan) =>
         throw new NotSupportedException("This configuration does not support assembly scanning.");
+
+    /// <summary>Scans the given assemblies for concrete <see cref="Profile"/> types.</summary>
+    void AddMaps(IEnumerable<Assembly> assembliesToScan) =>
+        throw new NotSupportedException("This configuration does not support assembly scanning.");
+
+    /// <summary>Scans the assemblies containing the given marker types for concrete <see cref="Profile"/> types.</summary>
+    void AddMaps(params Type[] handlerAssemblyMarkerTypes) =>
+        throw new NotSupportedException("This configuration does not support marker-type scanning.");
+
+    /// <summary>Scans the assemblies containing the given marker types for concrete <see cref="Profile"/> types.</summary>
+    void AddMaps(IEnumerable<Type> handlerAssemblyMarkerTypes) =>
+        throw new NotSupportedException("This configuration does not support marker-type scanning.");
+
+    /// <summary>Scans the named assemblies for concrete <see cref="Profile"/> types.</summary>
+    void AddMaps(params string[] assemblyNamesToScan) =>
+        throw new NotSupportedException("This configuration does not support assembly-name scanning.");
+
+    /// <summary>Scans the named assemblies for concrete <see cref="Profile"/> types.</summary>
+    void AddMaps(IEnumerable<string> assemblyNamesToScan) =>
+        throw new NotSupportedException("This configuration does not support assembly-name scanning.");
+
+    /// <summary>Creates and configures a named inline profile.</summary>
+    void CreateProfile(string profileName, Action<IProfileExpression> config) =>
+        throw new NotSupportedException("This configuration does not support CreateProfile.");
+
+    /// <summary>Configures the default service factory used for resolvers, converters, and mapping actions.</summary>
+    void ConstructServicesUsing(Func<Type, object> constructor) =>
+        throw new NotSupportedException("This configuration does not support ConstructServicesUsing.");
 
     /// <summary>Disables automatic constructor mapping across profiles in this configuration.</summary>
     void DisableConstructorMapping() =>
@@ -59,6 +134,30 @@ public interface IMappingExpression
 {
     /// <summary>Limits recursive traversal depth for this map.</summary>
     IMappingExpression MaxDepth(int depth);
+
+    /// <summary>Includes a derived source/destination pair for polymorphic dispatch and rule inheritance.</summary>
+    IMappingExpression Include(Type derivedSourceType, Type derivedDestinationType) =>
+        throw new NotSupportedException("This mapping expression does not support Include.");
+
+    /// <summary>Inherits mapping rules from a base source/destination pair.</summary>
+    IMappingExpression IncludeBase(Type sourceBaseType, Type destinationBaseType) =>
+        throw new NotSupportedException("This mapping expression does not support IncludeBase.");
+
+    /// <summary>Includes all registered derived source/destination pairs automatically.</summary>
+    IMappingExpression IncludeAllDerived() =>
+        throw new NotSupportedException("This mapping expression does not support IncludeAllDerived.");
+
+    /// <summary>Preserves object identity across cyclic or shared object graphs during a single <c>Map</c> call.</summary>
+    IMappingExpression PreserveReferences() =>
+        throw new NotSupportedException("This mapping expression does not support PreserveReferences.");
+
+    /// <summary>Creates and returns a reverse untyped mapping expression.</summary>
+    IMappingExpression ReverseMap() =>
+        throw new NotSupportedException("This mapping expression does not support ReverseMap.");
+
+    /// <summary>Replaces member mapping with an <see cref="ITypeConverter{TSource, TDestination}"/> of the specified type.</summary>
+    void ConvertUsing(Type typeConverterType) =>
+        throw new NotSupportedException("This mapping expression does not support ConvertUsing.");
 }
 
 /// <summary>Typed mapping configuration expression for <typeparamref name="TSource"/> to <typeparamref name="TDestination"/>.</summary>
@@ -100,6 +199,32 @@ public interface IMappingExpression<TSource, TDestination>
     /// <summary>Creates and returns a reverse mapping expression from <typeparamref name="TDestination"/> to <typeparamref name="TSource"/>.</summary>
     IMappingExpression<TDestination, TSource> ReverseMap() =>
         throw new NotSupportedException("This mapping expression does not support ReverseMap.");
+
+    /// <summary>Includes a derived source/destination pair for polymorphic dispatch and rule inheritance.</summary>
+    IMappingExpression<TSource, TDestination> Include<TDerivedSource, TDerivedDestination>()
+        where TDerivedSource : TSource
+        where TDerivedDestination : TDestination =>
+        throw new NotSupportedException("This mapping expression does not support Include.");
+
+    /// <summary>Includes a derived source/destination pair for polymorphic dispatch and rule inheritance.</summary>
+    IMappingExpression<TSource, TDestination> Include(Type derivedSourceType, Type derivedDestinationType) =>
+        throw new NotSupportedException("This mapping expression does not support Include.");
+
+    /// <summary>Inherits mapping rules from a base source/destination pair.</summary>
+    IMappingExpression<TSource, TDestination> IncludeBase<TSourceBase, TDestinationBase>() =>
+        throw new NotSupportedException("This mapping expression does not support IncludeBase.");
+
+    /// <summary>Inherits mapping rules from a base source/destination pair.</summary>
+    IMappingExpression<TSource, TDestination> IncludeBase(Type sourceBaseType, Type destinationBaseType) =>
+        throw new NotSupportedException("This mapping expression does not support IncludeBase.");
+
+    /// <summary>Includes all registered derived source/destination pairs automatically.</summary>
+    IMappingExpression<TSource, TDestination> IncludeAllDerived() =>
+        throw new NotSupportedException("This mapping expression does not support IncludeAllDerived.");
+
+    /// <summary>Preserves object identity across cyclic or shared object graphs during a single <c>Map</c> call.</summary>
+    IMappingExpression<TSource, TDestination> PreserveReferences() =>
+        throw new NotSupportedException("This mapping expression does not support PreserveReferences.");
 
     /// <summary>Registers an action executed before mapping destination members.</summary>
     IMappingExpression<TSource, TDestination> BeforeMap(Action<TSource, TDestination> beforeFunction) =>
@@ -332,7 +457,7 @@ public interface IMemberConfigurationExpression<TSource, TDestination, TMember>
 }
 
 /// <summary>Base class for grouping <see cref="CreateMap{TSource, TDestination}()"/> configurations.</summary>
-public abstract class Profile
+public abstract class Profile : IProfileExpression
 {
     internal List<MapDefinition> Definitions { get; } = [];
     internal List<string> GlobalIgnores { get; } = [];
@@ -368,31 +493,117 @@ public abstract class Profile
         Definitions.Add(definition);
         return new MappingExpression<TSource, TDestination>(definition, this);
     }
+
+    /// <summary>Creates a non-generic mapping configuration.</summary>
+    public IMappingExpression CreateMap(Type sourceType, Type destinationType) =>
+        CreateMap(sourceType, destinationType, MemberList.Destination);
+
+    /// <summary>Creates a non-generic mapping configuration specifying which <see cref="MemberList"/> to validate.</summary>
+    public IMappingExpression CreateMap(Type sourceType, Type destinationType, MemberList memberList)
+    {
+        ArgumentNullException.ThrowIfNull(sourceType);
+        ArgumentNullException.ThrowIfNull(destinationType);
+        var definition = new MapDefinition(sourceType, destinationType, memberList, this);
+        Definitions.Add(definition);
+        return new UntypedMappingExpression(definition, this);
+    }
 }
 
-internal sealed class ConfigurationBuilder : Profile, IMapperConfigurationExpression, Internal.IProfileExpressionInternal
+internal sealed class NamedProfile : Profile
+{
+    public NamedProfile(Action<IProfileExpression> configure) => configure(this);
+}
+
+/// <summary>Root configuration expression passed to <see cref="MapperConfiguration"/>.</summary>
+public class MapperConfigurationExpression : Profile, IMapperConfigurationExpression, Internal.IProfileExpressionInternal
 {
     private readonly List<Action<TypeMap, IMappingExpression>> mapRules = [];
-    private readonly List<Profile> profiles = [];
+    private readonly HashSet<Type> registeredProfileTypes = [];
+    internal Func<Type, object>? ServiceCtor { get; private set; }
 
+    /// <inheritdoc />
     public void AddProfile<TProfile>() where TProfile : Profile, new() => AddProfile(new TProfile());
 
+    /// <inheritdoc />
     public void AddProfile(Profile profile)
     {
         ArgumentNullException.ThrowIfNull(profile);
-        profiles.Add(profile);
+        registeredProfileTypes.Add(profile.GetType());
         Definitions.AddRange(profile.Definitions);
         GlobalIgnores.AddRange(profile.GlobalIgnores);
     }
 
-    public void AddMaps(params Assembly[] assembliesToScan)
+    /// <inheritdoc />
+    public void AddProfile(Type profileType)
     {
+        ArgumentNullException.ThrowIfNull(profileType);
+        if (!profileType.IsSubclassOf(typeof(Profile)) || profileType.IsAbstract)
+            throw new ArgumentException($"{profileType.Name} must be a concrete Profile subclass.", nameof(profileType));
+        AddProfile((Profile)Activator.CreateInstance(profileType)!);
+    }
+
+    /// <inheritdoc />
+    public void AddProfiles(IEnumerable<Profile> profiles)
+    {
+        ArgumentNullException.ThrowIfNull(profiles);
+        foreach (var profile in profiles)
+            AddProfile(profile);
+    }
+
+    /// <inheritdoc />
+    public void AddMaps(params Assembly[] assembliesToScan) => AddMaps((IEnumerable<Assembly>)assembliesToScan);
+
+    /// <inheritdoc />
+    public void AddMaps(IEnumerable<Assembly> assembliesToScan)
+    {
+        ArgumentNullException.ThrowIfNull(assembliesToScan);
         foreach (var assembly in assembliesToScan.Distinct())
             foreach (var type in assembly.DefinedTypes.Where(t =>
                 !t.IsAbstract && !t.ContainsGenericParameters && t.IsSubclassOf(typeof(Profile))))
-                AddProfile((Profile)Activator.CreateInstance(type.AsType())!);
+            {
+                var profileType = type.AsType();
+                if (!registeredProfileTypes.Contains(profileType))
+                    AddProfile((Profile)Activator.CreateInstance(profileType)!);
+            }
     }
 
+    /// <inheritdoc />
+    public void AddMaps(params Type[] handlerAssemblyMarkerTypes) =>
+        AddMaps((IEnumerable<Type>)handlerAssemblyMarkerTypes);
+
+    /// <inheritdoc />
+    public void AddMaps(IEnumerable<Type> handlerAssemblyMarkerTypes)
+    {
+        ArgumentNullException.ThrowIfNull(handlerAssemblyMarkerTypes);
+        AddMaps(handlerAssemblyMarkerTypes.Select(t => t.Assembly));
+    }
+
+    /// <inheritdoc />
+    public void AddMaps(params string[] assemblyNamesToScan) =>
+        AddMaps((IEnumerable<string>)assemblyNamesToScan);
+
+    /// <inheritdoc />
+    public void AddMaps(IEnumerable<string> assemblyNamesToScan)
+    {
+        ArgumentNullException.ThrowIfNull(assemblyNamesToScan);
+        AddMaps(assemblyNamesToScan.Select(name => Assembly.Load(name)));
+    }
+
+    /// <inheritdoc />
+    public void CreateProfile(string profileName, Action<IProfileExpression> config)
+    {
+        ArgumentNullException.ThrowIfNull(config);
+        AddProfile(new NamedProfile(config));
+    }
+
+    /// <inheritdoc />
+    public void ConstructServicesUsing(Func<Type, object> constructor)
+    {
+        ArgumentNullException.ThrowIfNull(constructor);
+        ServiceCtor = constructor;
+    }
+
+    /// <inheritdoc />
     public void ForAllMaps(Action<TypeMap, IMappingExpression> configuration)
     {
         ArgumentNullException.ThrowIfNull(configuration);
@@ -416,8 +627,6 @@ internal sealed class ConfigurationBuilder : Profile, IMapperConfigurationExpres
 
     internal void PrepareDefinitions()
     {
-        // Copy definitions belonging to external Profile instances before applying reverse rules or ForAllMaps
-        // so shared Profile objects are never mutated across configurations.
         var copies = new Dictionary<MapDefinition, MapDefinition>(ReferenceEqualityComparer.Instance);
         for (var i = 0; i < Definitions.Count; i++)
         {
@@ -441,6 +650,8 @@ internal sealed class ConfigurationBuilder : Profile, IMapperConfigurationExpres
             }
         }
 
+        ApplyTypeInheritance();
+
         for (var i = 0; i < Definitions.Count; i++)
         {
             var def = Definitions[i];
@@ -451,6 +662,112 @@ internal sealed class ConfigurationBuilder : Profile, IMapperConfigurationExpres
                 foreach (var rule in mapRules) rule(typeMap, def);
             }
         }
+    }
+
+    private void ApplyTypeInheritance()
+    {
+        var byPair = new Dictionary<(Type Source, Type Destination), MapDefinition>(Definitions.Count);
+        foreach (var def in Definitions)
+            byPair.TryAdd((def.Source, def.Destination), def);
+
+        // Expand IncludeAllDerived and synchronize Include <-> IncludeBase links.
+        foreach (var def in Definitions)
+        {
+            if (def.IncludeAllDerivedFlag)
+            {
+                foreach (var candidate in Definitions)
+                {
+                    if (ReferenceEquals(candidate, def)) continue;
+                    if (def.Source.IsAssignableFrom(candidate.Source) &&
+                        def.Destination.IsAssignableFrom(candidate.Destination))
+                    {
+                        def.IncludedDerivedPairs.Add((candidate.Source, candidate.Destination));
+                    }
+                }
+            }
+
+            foreach (var derivedPair in def.IncludedDerivedPairs)
+            {
+                if (byPair.TryGetValue(derivedPair, out var derivedDef))
+                    derivedDef.IncludedBasePairs.Add((def.Source, def.Destination));
+            }
+        }
+
+        foreach (var def in Definitions)
+        {
+            foreach (var basePair in def.IncludedBasePairs)
+            {
+                if (byPair.TryGetValue(basePair, out var baseDef))
+                    baseDef.IncludedDerivedPairs.Add((def.Source, def.Destination));
+            }
+        }
+
+        // Topologically inherit rules from base definitions to derived definitions.
+        var applied = new HashSet<MapDefinition>(ReferenceEqualityComparer.Instance);
+        var visiting = new HashSet<MapDefinition>(ReferenceEqualityComparer.Instance);
+
+        void ApplyBaseToDerived(MapDefinition derived)
+        {
+            if (!applied.Add(derived)) return;
+            if (!visiting.Add(derived)) return;
+
+            foreach (var basePair in derived.IncludedBasePairs)
+            {
+                if (!byPair.TryGetValue(basePair, out var baseDef)) continue;
+                ApplyBaseToDerived(baseDef);
+                InheritFromBase(baseDef, derived);
+            }
+
+            visiting.Remove(derived);
+        }
+
+        foreach (var def in Definitions)
+            ApplyBaseToDerived(def);
+    }
+
+    private static void InheritFromBase(MapDefinition baseDef, MapDefinition derivedDef)
+    {
+        foreach (var (name, baseRule) in baseDef.Rules)
+        {
+            if (!derivedDef.Rules.TryGetValue(name, out var derivedRule))
+            {
+                derivedDef.Rules[name] = baseRule.Clone();
+            }
+            else if (!derivedRule.HasProducer && !derivedRule.IsIgnored)
+            {
+                var merged = baseRule.Clone();
+                merged.CopyModifiersFrom(derivedRule);
+                derivedDef.Rules[name] = merged;
+            }
+        }
+
+        foreach (var pathRule in baseDef.PathRules)
+        {
+            if (!derivedDef.PathRules.Any(p => p.PathKey == pathRule.PathKey))
+                derivedDef.PathRules.Add(pathRule);
+        }
+
+        if (baseDef.BeforeMapActions.Count > 0)
+        {
+            derivedDef.BeforeMapActions.InsertRange(0, baseDef.BeforeMapActions);
+            derivedDef.TypedBeforeMapActions.InsertRange(0, baseDef.TypedBeforeMapActions);
+        }
+        if (baseDef.BeforeMapServiceTypes.Count > 0)
+            derivedDef.BeforeMapServiceTypes.InsertRange(0, baseDef.BeforeMapServiceTypes);
+
+        if (baseDef.AfterMapActions.Count > 0)
+        {
+            derivedDef.AfterMapActions.InsertRange(0, baseDef.AfterMapActions);
+            derivedDef.TypedAfterMapActions.InsertRange(0, baseDef.TypedAfterMapActions);
+        }
+        if (baseDef.AfterMapServiceTypes.Count > 0)
+            derivedDef.AfterMapServiceTypes.InsertRange(0, baseDef.AfterMapServiceTypes);
+
+        if (derivedDef.DepthLimit == 0 && baseDef.DepthLimit > 0)
+            derivedDef.MaxDepth(baseDef.DepthLimit);
+
+        if (baseDef.PreserveReferencesFlag)
+            derivedDef.PreserveReferencesFlag = true;
     }
 
     private static void ApplyDerivedReverseRules(MapDefinition forward, MapDefinition reverse)
@@ -466,7 +783,6 @@ internal sealed class ConfigurationBuilder : Profile, IMapperConfigurationExpres
             if (!dstDetails.ReadablePropertyMap.TryGetValue(dstName, out var dstProp))
                 continue;
 
-            // Reverse direct member chain (e.g., s => s.Name or s => s.Address.City)
             if (rule.SourceExpression is { } expr &&
                 TryExtractMemberChain(expr.Body, expr.Parameters[0], out var chain) &&
                 chain.Length > 0)
@@ -508,7 +824,6 @@ internal sealed class ConfigurationBuilder : Profile, IMapperConfigurationExpres
             }
         }
 
-        // Reverse convention-flattened properties (e.g. Forward Customer.Address.City -> Destination AddressCity)
         foreach (var dstProp in dstDetails.ReadableProperties)
         {
             if (forward.Rules.ContainsKey(dstProp.Name))
@@ -608,7 +923,7 @@ internal sealed class MemberRule
     public PropertyInfo? ConventionSource { get; set; }
     public LambdaExpression? SourceExpression { get; set; }
     public Delegate? TypedContextualResolver { get; set; }
-    public byte ContextualResolverArity { get; set; } // 2, 3, 4
+    public byte ContextualResolverArity { get; set; }
     public MemberInfo[]? FlattenedChain { get; set; }
 
     public Type? ResolverOrConverterType { get; set; }
@@ -700,6 +1015,11 @@ internal sealed class MapDefinition(Type source, Type destination, MemberList me
     public List<PathRule> PathRules { get; } = [];
     public Dictionary<string, CtorParamRule> CtorParamRules { get; } = new(StringComparer.OrdinalIgnoreCase);
 
+    public HashSet<(Type Source, Type Destination)> IncludedDerivedPairs { get; } = [];
+    public HashSet<(Type Source, Type Destination)> IncludedBasePairs { get; } = [];
+    public bool IncludeAllDerivedFlag { get; set; }
+    public bool PreserveReferencesFlag { get; set; }
+
     public List<Action<object, object, ResolutionContext>> BeforeMapActions { get; } = [];
     public List<Delegate> TypedBeforeMapActions { get; } = [];
     public List<Type> BeforeMapServiceTypes { get; } = [];
@@ -712,7 +1032,7 @@ internal sealed class MapDefinition(Type source, Type destination, MemberList me
     public Delegate? ConstructUsingDelegate { get; set; }
 
     public Delegate? TypeConverterDelegate { get; set; }
-    public byte TypeConverterArity { get; set; } // 2=(s,d), 3=(s,d,ctx)
+    public byte TypeConverterArity { get; set; }
     public object? TypeConverterInstance { get; set; }
     public Type? TypeConverterType { get; set; }
 
@@ -734,13 +1054,17 @@ internal sealed class MapDefinition(Type source, Type destination, MemberList me
             TypeConverterType = TypeConverterType,
             DisableCtorValidationFlag = DisableCtorValidationFlag,
             IgnoreInaccessibleSetters = IgnoreInaccessibleSetters,
-            ReverseSourceDefinition = ReverseSourceDefinition
+            ReverseSourceDefinition = ReverseSourceDefinition,
+            IncludeAllDerivedFlag = IncludeAllDerivedFlag,
+            PreserveReferencesFlag = PreserveReferencesFlag
         };
         foreach (var (name, rule) in Rules) copy.Rules.Add(name, rule.Clone());
         foreach (var srcName in IgnoredSourceMembers) copy.IgnoredSourceMembers.Add(srcName);
         copy.ForAllMemberCallbacks.AddRange(ForAllMemberCallbacks);
         copy.PathRules.AddRange(PathRules);
         foreach (var (k, v) in CtorParamRules) copy.CtorParamRules.Add(k, v);
+        foreach (var p in IncludedDerivedPairs) copy.IncludedDerivedPairs.Add(p);
+        foreach (var p in IncludedBasePairs) copy.IncludedBasePairs.Add(p);
         copy.BeforeMapActions.AddRange(BeforeMapActions);
         copy.TypedBeforeMapActions.AddRange(TypedBeforeMapActions);
         copy.BeforeMapServiceTypes.AddRange(BeforeMapServiceTypes);
@@ -768,6 +1092,97 @@ internal sealed class MapDefinition(Type source, Type destination, MemberList me
         DepthLimit = depth;
         return this;
     }
+
+    public IMappingExpression Include(Type derivedSourceType, Type derivedDestinationType)
+    {
+        IncludedDerivedPairs.Add((derivedSourceType, derivedDestinationType));
+        return this;
+    }
+
+    public IMappingExpression IncludeBase(Type sourceBaseType, Type destinationBaseType)
+    {
+        IncludedBasePairs.Add((sourceBaseType, destinationBaseType));
+        return this;
+    }
+
+    public IMappingExpression IncludeAllDerived()
+    {
+        IncludeAllDerivedFlag = true;
+        return this;
+    }
+
+    public IMappingExpression PreserveReferences()
+    {
+        PreserveReferencesFlag = true;
+        return this;
+    }
+
+    public IMappingExpression ReverseMap()
+    {
+        var reverseDef = new MapDefinition(Destination, Source, MemberList, OwnerProfile)
+        {
+            ReverseSourceDefinition = this
+        };
+        OwnerProfile.Definitions.Add(reverseDef);
+        return reverseDef;
+    }
+
+    public void ConvertUsing(Type typeConverterType)
+    {
+        ArgumentNullException.ThrowIfNull(typeConverterType);
+        TypeConverterType = typeConverterType;
+        TypeConverterInstance = null;
+        TypeConverterDelegate = null;
+    }
+}
+
+internal sealed class UntypedMappingExpression(MapDefinition definition, Profile ownerProfile) : IMappingExpression
+{
+    public IMappingExpression MaxDepth(int depth)
+    {
+        definition.MaxDepth(depth);
+        return this;
+    }
+
+    public IMappingExpression Include(Type derivedSourceType, Type derivedDestinationType)
+    {
+        ArgumentNullException.ThrowIfNull(derivedSourceType);
+        ArgumentNullException.ThrowIfNull(derivedDestinationType);
+        definition.Include(derivedSourceType, derivedDestinationType);
+        return this;
+    }
+
+    public IMappingExpression IncludeBase(Type sourceBaseType, Type destinationBaseType)
+    {
+        ArgumentNullException.ThrowIfNull(sourceBaseType);
+        ArgumentNullException.ThrowIfNull(destinationBaseType);
+        definition.IncludeBase(sourceBaseType, destinationBaseType);
+        return this;
+    }
+
+    public IMappingExpression IncludeAllDerived()
+    {
+        definition.IncludeAllDerived();
+        return this;
+    }
+
+    public IMappingExpression PreserveReferences()
+    {
+        definition.PreserveReferences();
+        return this;
+    }
+
+    public IMappingExpression ReverseMap()
+    {
+        var reverseDef = new MapDefinition(definition.Destination, definition.Source, definition.MemberList, ownerProfile)
+        {
+            ReverseSourceDefinition = definition
+        };
+        ownerProfile.Definitions.Add(reverseDef);
+        return new UntypedMappingExpression(reverseDef, ownerProfile);
+    }
+
+    public void ConvertUsing(Type typeConverterType) => definition.ConvertUsing(typeConverterType);
 }
 
 /// <summary>Describes a configured source-to-destination mapping.</summary>
@@ -793,6 +1208,42 @@ internal sealed class MappingExpression<TSource, TDestination>(MapDefinition def
     public IMappingExpression<TSource, TDestination> MaxDepth(int depth)
     {
         definition.MaxDepth(depth);
+        return this;
+    }
+
+    public IMappingExpression<TSource, TDestination> Include<TDerivedSource, TDerivedDestination>()
+        where TDerivedSource : TSource
+        where TDerivedDestination : TDestination =>
+        Include(typeof(TDerivedSource), typeof(TDerivedDestination));
+
+    public IMappingExpression<TSource, TDestination> Include(Type derivedSourceType, Type derivedDestinationType)
+    {
+        ArgumentNullException.ThrowIfNull(derivedSourceType);
+        ArgumentNullException.ThrowIfNull(derivedDestinationType);
+        definition.IncludedDerivedPairs.Add((derivedSourceType, derivedDestinationType));
+        return this;
+    }
+
+    public IMappingExpression<TSource, TDestination> IncludeBase<TSourceBase, TDestinationBase>() =>
+        IncludeBase(typeof(TSourceBase), typeof(TDestinationBase));
+
+    public IMappingExpression<TSource, TDestination> IncludeBase(Type sourceBaseType, Type destinationBaseType)
+    {
+        ArgumentNullException.ThrowIfNull(sourceBaseType);
+        ArgumentNullException.ThrowIfNull(destinationBaseType);
+        definition.IncludedBasePairs.Add((sourceBaseType, destinationBaseType));
+        return this;
+    }
+
+    public IMappingExpression<TSource, TDestination> IncludeAllDerived()
+    {
+        definition.IncludeAllDerivedFlag = true;
+        return this;
+    }
+
+    public IMappingExpression<TSource, TDestination> PreserveReferences()
+    {
+        definition.PreserveReferencesFlag = true;
         return this;
     }
 
@@ -921,13 +1372,7 @@ internal sealed class MappingExpression<TSource, TDestination>(MapDefinition def
         definition.TypeConverterDelegate = null;
     }
 
-    public void ConvertUsing(Type typeConverterType)
-    {
-        ArgumentNullException.ThrowIfNull(typeConverterType);
-        definition.TypeConverterType = typeConverterType;
-        definition.TypeConverterInstance = null;
-        definition.TypeConverterDelegate = null;
-    }
+    public void ConvertUsing(Type typeConverterType) => definition.ConvertUsing(typeConverterType);
 
     public IMappingExpression<TDestination, TSource> ReverseMap()
     {
@@ -988,7 +1433,7 @@ internal sealed class MappingExpression<TSource, TDestination>(MapDefinition def
         ArgumentNullException.ThrowIfNull(destinationMember);
         ArgumentNullException.ThrowIfNull(memberOptions);
 
-        if (!ConfigurationBuilder.TryExtractMemberChain(destinationMember.Body, destinationMember.Parameters[0], out var chain) ||
+        if (!MapperConfigurationExpression.TryExtractMemberChain(destinationMember.Body, destinationMember.Parameters[0], out var chain) ||
             chain.Any(m => m is not PropertyInfo p || p.SetMethod?.IsPublic != true))
             throw new ArgumentException("Select a chain of public writable destination properties.", nameof(destinationMember));
 
@@ -1007,7 +1452,7 @@ internal sealed class MappingExpression<TSource, TDestination>(MapDefinition def
     {
         ArgumentNullException.ThrowIfNull(sourceMember);
         ArgumentNullException.ThrowIfNull(memberOptions);
-        if (!ConfigurationBuilder.TryExtractMemberChain(sourceMember.Body, sourceMember.Parameters[0], out var chain) ||
+        if (!MapperConfigurationExpression.TryExtractMemberChain(sourceMember.Body, sourceMember.Parameters[0], out var chain) ||
             chain.Length != 1)
             throw new ArgumentException("Select a direct source member.", nameof(sourceMember));
         return ForSourceMember(chain[0].Name, memberOptions);
@@ -1088,7 +1533,6 @@ internal sealed class PathOptions<TSource, TDestination, TMember>(PropertyInfo l
     {
         ArgumentNullException.ThrowIfNull(condition);
         PathCondition = condition;
-        // Ensure a rule that only configures Condition on a path stays non-ignored if leaf matched later.
         _ = leafProperty;
     }
 }

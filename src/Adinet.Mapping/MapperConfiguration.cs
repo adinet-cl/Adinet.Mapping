@@ -17,6 +17,9 @@ public interface IConfigurationProvider
     /// <summary>Creates a new <see cref="IMapper"/> using this configuration.</summary>
     IMapper CreateMapper();
 
+    /// <summary>Creates a new <see cref="IMapper"/> using a custom service factory.</summary>
+    IMapper CreateMapper(Func<Type, object> serviceCtor) => CreateMapper();
+
     /// <summary>Validates all configured maps and throws <see cref="AutoMapperConfigurationException"/> on errors.</summary>
     void AssertConfigurationIsValid();
 
@@ -111,6 +114,8 @@ public sealed class MapperConfiguration : IConfigurationProvider
             Delegate[] typedAfterMapActions,
             Type[] afterMapServiceTypes,
             int depthLimit,
+            bool preserveReferences,
+            bool hasIncludedDerived,
             bool allowNullCollections,
             bool allowNullDestinationValues,
             bool disableCtorValidation,
@@ -137,6 +142,8 @@ public sealed class MapperConfiguration : IConfigurationProvider
             TypedAfterMapActions = typedAfterMapActions;
             AfterMapServiceTypes = afterMapServiceTypes;
             DepthLimit = depthLimit;
+            PreserveReferences = preserveReferences;
+            HasIncludedDerived = hasIncludedDerived;
             AllowNullCollections = allowNullCollections;
             AllowNullDestinationValues = allowNullDestinationValues;
             DisableCtorValidation = disableCtorValidation;
@@ -166,6 +173,8 @@ public sealed class MapperConfiguration : IConfigurationProvider
         public Delegate[] TypedAfterMapActions { get; }
         public Type[] AfterMapServiceTypes { get; }
         public int DepthLimit { get; }
+        public bool PreserveReferences { get; }
+        public bool HasIncludedDerived { get; }
         public bool AllowNullCollections { get; }
         public bool AllowNullDestinationValues { get; }
         public bool DisableCtorValidation { get; }
@@ -206,38 +215,46 @@ public sealed class MapperConfiguration : IConfigurationProvider
     }
 
     private readonly FrozenDictionary<Pair, MappingPlan> plans;
+    private readonly FrozenDictionary<Pair, MappingPlan> polymorphicDispatch;
     private readonly FrozenSet<Type> mappedDestinations;
     private readonly Dictionary<Type, List<Type>> polymorphicSourcesByDestination = [];
 
     internal bool RequiresCallContext { get; }
+    internal Func<Type, object>? DefaultServiceCtor { get; }
 
     /// <summary>Initializes a new <see cref="MapperConfiguration"/> from the specified configuration delegate.</summary>
     public MapperConfiguration(Action<IMapperConfigurationExpression> configure)
+        : this(BuildExpression(configure))
     {
-        ArgumentNullException.ThrowIfNull(configure);
-        var builder = new ConfigurationBuilder();
-        configure(builder);
-        builder.PrepareDefinitions();
+    }
 
-        var destSet = new HashSet<Type>(builder.Definitions.Count);
-        foreach (var definition in builder.Definitions)
+    /// <summary>Initializes a new <see cref="MapperConfiguration"/> from an existing <see cref="MapperConfigurationExpression"/>.</summary>
+    public MapperConfiguration(MapperConfigurationExpression configurationExpression)
+    {
+        ArgumentNullException.ThrowIfNull(configurationExpression);
+        DefaultServiceCtor = configurationExpression.ServiceCtor;
+        configurationExpression.PrepareDefinitions();
+
+        var destSet = new HashSet<Type>(configurationExpression.Definitions.Count);
+        foreach (var definition in configurationExpression.Definitions)
             destSet.Add(definition.Destination);
         mappedDestinations = destSet.ToFrozenSet();
 
-        var planDict = new Dictionary<Pair, MappingPlan>(builder.Definitions.Count, PairComparer.Instance);
+        var planDict = new Dictionary<Pair, MappingPlan>(configurationExpression.Definitions.Count, PairComparer.Instance);
         var anyMaxDepth = false;
+        var anyPreserveReferences = false;
 
-        foreach (var definition in builder.Definitions)
+        foreach (var definition in configurationExpression.Definitions)
         {
             var pair = new Pair(definition.Source, definition.Destination);
             var dstDetails = TypeDetails.Get(pair.Destination);
             var srcDetails = TypeDetails.Get(pair.Source);
 
-            var allowNullCollections = builder.EffectiveAllowNullCollections(definition);
-            var allowNullDestinationValues = builder.EffectiveAllowNullDestinationValues(definition);
-            var disableCtorMapping = builder.EffectiveDisableConstructorMapping(definition);
-            var shouldMapProperty = builder.EffectiveShouldMapProperty(definition);
-            var globalIgnores = builder.EffectiveGlobalIgnores(definition);
+            var allowNullCollections = configurationExpression.EffectiveAllowNullCollections(definition);
+            var allowNullDestinationValues = configurationExpression.EffectiveAllowNullDestinationValues(definition);
+            var disableCtorMapping = configurationExpression.EffectiveDisableConstructorMapping(definition);
+            var shouldMapProperty = configurationExpression.EffectiveShouldMapProperty(definition);
+            var globalIgnores = configurationExpression.EffectiveGlobalIgnores(definition);
 
             var ctorPlan = SelectConstructorPlan(definition, dstDetails, disableCtorMapping);
 
@@ -273,6 +290,8 @@ public sealed class MapperConfiguration : IConfigurationProvider
 
             if (definition.DepthLimit > 0)
                 anyMaxDepth = true;
+            if (definition.PreserveReferencesFlag)
+                anyPreserveReferences = true;
 
             var plan = new MappingPlan(
                 this,
@@ -296,6 +315,8 @@ public sealed class MapperConfiguration : IConfigurationProvider
                 definition.TypedAfterMapActions.ToArray(),
                 definition.AfterMapServiceTypes.ToArray(),
                 definition.DepthLimit,
+                definition.PreserveReferencesFlag,
+                definition.IncludedDerivedPairs.Count > 0,
                 allowNullCollections,
                 allowNullDestinationValues,
                 definition.DisableCtorValidationFlag,
@@ -312,8 +333,50 @@ public sealed class MapperConfiguration : IConfigurationProvider
             srcList.Add(pair.Source);
         }
 
+        // Build transitive Include polymorphic dispatch table.
+        var defByPair = new Dictionary<Pair, MapDefinition>(configurationExpression.Definitions.Count, PairComparer.Instance);
+        foreach (var def in configurationExpression.Definitions)
+            defByPair[new Pair(def.Source, def.Destination)] = def;
+
+        var polyDict = new Dictionary<Pair, MappingPlan>(PairComparer.Instance);
+        foreach (var baseDef in configurationExpression.Definitions)
+        {
+            if (baseDef.IncludedDerivedPairs.Count == 0) continue;
+            var closure = new HashSet<(Type Source, Type Destination)>();
+            var queue = new Queue<(Type Source, Type Destination)>(baseDef.IncludedDerivedPairs);
+            while (queue.Count > 0)
+            {
+                var next = queue.Dequeue();
+                if (!closure.Add(next)) continue;
+                if (defByPair.TryGetValue(new Pair(next.Source, next.Destination), out var nextDef))
+                {
+                    foreach (var deeper in nextDef.IncludedDerivedPairs)
+                        queue.Enqueue(deeper);
+                }
+            }
+
+            foreach (var (derivedSrc, derivedDst) in closure)
+            {
+                if (planDict.TryGetValue(new Pair(derivedSrc, derivedDst), out var derivedPlan))
+                {
+                    var key = new Pair(derivedSrc, baseDef.Destination);
+                    if (!planDict.ContainsKey(key))
+                        polyDict[key] = derivedPlan;
+                }
+            }
+        }
+
         plans = planDict.ToFrozenDictionary(PairComparer.Instance);
-        RequiresCallContext = anyMaxDepth;
+        polymorphicDispatch = polyDict.ToFrozenDictionary(PairComparer.Instance);
+        RequiresCallContext = anyMaxDepth || anyPreserveReferences;
+    }
+
+    private static MapperConfigurationExpression BuildExpression(Action<IMapperConfigurationExpression> configure)
+    {
+        ArgumentNullException.ThrowIfNull(configure);
+        var expr = new MapperConfigurationExpression();
+        configure(expr);
+        return expr;
     }
 
     private static ConstructorPlan? SelectConstructorPlan(
@@ -424,13 +487,17 @@ public sealed class MapperConfiguration : IConfigurationProvider
 
     internal bool HasAnyPlanForOrDerived(Type sourceType, Type destinationType)
     {
-        if (plans.ContainsKey(new(sourceType, destinationType)))
+        if (plans.ContainsKey(new(sourceType, destinationType)) ||
+            polymorphicDispatch.ContainsKey(new(sourceType, destinationType)))
             return true;
         return HasPolymorphicSourcePlans(sourceType, destinationType);
     }
 
     internal bool HasPolymorphicSourcePlans(Type declaredSourceType, Type destinationType)
     {
+        if (plans.TryGetValue(new(declaredSourceType, destinationType), out var plan) && plan.HasIncludedDerived)
+            return true;
+
         if (declaredSourceType.IsSealed || declaredSourceType.IsValueType)
             return false;
 
@@ -545,8 +612,33 @@ public sealed class MapperConfiguration : IConfigurationProvider
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     internal bool TryPlan(Pair pair, out MappingPlan plan) => plans.TryGetValue(pair, out plan!);
 
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    internal bool TryResolveRuntimePlan(Type runtimeSource, Type destination, out MappingPlan plan)
+    {
+        var key = new Pair(runtimeSource, destination);
+        if (plans.TryGetValue(key, out plan!) || polymorphicDispatch.TryGetValue(key, out plan!))
+            return true;
+
+        for (var bt = runtimeSource.BaseType; bt is not null && bt != typeof(object); bt = bt.BaseType)
+        {
+            var baseKey = new Pair(bt, destination);
+            if (plans.TryGetValue(baseKey, out plan!) || polymorphicDispatch.TryGetValue(baseKey, out plan!))
+                return true;
+        }
+
+        plan = null!;
+        return false;
+    }
+
     /// <inheritdoc />
-    public IMapper CreateMapper() => new Mapper(this);
+    public IMapper CreateMapper() => new Mapper(this, DefaultServiceCtor);
+
+    /// <inheritdoc />
+    public IMapper CreateMapper(Func<Type, object> serviceCtor)
+    {
+        ArgumentNullException.ThrowIfNull(serviceCtor);
+        return new Mapper(this, serviceCtor);
+    }
 
     /// <inheritdoc />
     public void CompileMappings()
@@ -715,7 +807,8 @@ public sealed class MapperConfiguration : IConfigurationProvider
 
     private bool CanMap(Type source, Type destination)
     {
-        if (plans.ContainsKey(new(source, destination))) return true;
+        if (plans.ContainsKey(new(source, destination)) || polymorphicDispatch.ContainsKey(new(source, destination)))
+            return true;
 
         var dstDetails = TypeDetails.Get(destination);
         var srcDetails = TypeDetails.Get(source);

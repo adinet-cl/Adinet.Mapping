@@ -38,6 +38,22 @@ public interface IMapper : ITypedMapperOptions
 
     /// <summary>Maps <paramref name="source"/> onto <paramref name="destination"/>.</summary>
     TDestination Map<TSource, TDestination>(TSource source, TDestination destination);
+
+    /// <summary>Maps <paramref name="source"/> from <paramref name="sourceType"/> to <paramref name="destinationType"/>.</summary>
+    object Map(object? source, Type sourceType, Type destinationType) =>
+        throw new NotSupportedException("This mapper does not support non-generic Map overloads.");
+
+    /// <summary>Maps <paramref name="source"/> onto <paramref name="destination"/> using runtime types.</summary>
+    object Map(object? source, object? destination, Type sourceType, Type destinationType) =>
+        throw new NotSupportedException("This mapper does not support non-generic Map overloads.");
+
+    /// <summary>Maps <paramref name="source"/> using runtime types and per-call options.</summary>
+    object Map(object? source, Type sourceType, Type destinationType, Action<IMappingOperationOptions<object, object>> opts) =>
+        throw new NotSupportedException("This mapper does not support non-generic Map overloads.");
+
+    /// <summary>Maps <paramref name="source"/> onto <paramref name="destination"/> using runtime types and per-call options.</summary>
+    object Map(object? source, object? destination, Type sourceType, Type destinationType, Action<IMappingOperationOptions<object, object>> opts) =>
+        throw new NotSupportedException("This mapper does not support non-generic Map overloads.");
 }
 
 /// <summary>Extension methods for <see cref="IMapper"/>.</summary>
@@ -70,17 +86,32 @@ public abstract class TypedMapperOptions : ITypedMapperOptions
 public sealed class Mapper : TypedMapperOptions, IMapper
 {
     private readonly MapperConfiguration configuration;
+    private readonly Func<Type, object>? serviceCtor;
+    private readonly ResolutionContext defaultContext;
 
     /// <summary>Initializes a new <see cref="Mapper"/> for the given configuration.</summary>
-    public Mapper(IConfigurationProvider configuration) =>
-        this.configuration = configuration as MapperConfiguration ?? throw new ArgumentException("Expected a MapperConfiguration.", nameof(configuration));
+    public Mapper(IConfigurationProvider configuration)
+        : this(configuration, (configuration as MapperConfiguration)?.DefaultServiceCtor)
+    {
+    }
+
+    /// <summary>Initializes a new <see cref="Mapper"/> with an explicit service factory for resolvers and converters.</summary>
+    public Mapper(IConfigurationProvider configuration, Func<Type, object>? serviceCtor)
+    {
+        this.configuration = configuration as MapperConfiguration
+            ?? throw new ArgumentException("Expected a MapperConfiguration.", nameof(configuration));
+        this.serviceCtor = serviceCtor ?? this.configuration.DefaultServiceCtor;
+        defaultContext = new ResolutionContext(null, this.serviceCtor, mapper: this, isImmutableDefault: true);
+    }
 
     /// <inheritdoc />
     public IConfigurationProvider ConfigurationProvider => configuration;
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     private ResolutionContext InitialContext() =>
-        configuration.RequiresCallContext ? new ResolutionContext(null) : ResolutionContext.WithoutOptions;
+        configuration.RequiresCallContext
+            ? new ResolutionContext(null, serviceCtor, mapper: this)
+            : defaultContext;
 
     internal override TDestination MapNew<TSource, TDestination>(TSource source, Action<IMappingOperationOptions<TSource, TDestination>> options) =>
         MapTypedCore<TSource, TDestination>(source, default!, hasExisting: false, NewContext(options));
@@ -93,7 +124,7 @@ public sealed class Mapper : TypedMapperOptions, IMapper
 
         var runtime = source.GetType();
         var ctx = InitialContext();
-        if (configuration.TryPlan(new Pair(runtime, typeof(TDestination)), out var plan) && plan.SupportsCompiledExecution)
+        if (configuration.TryResolveRuntimePlan(runtime, typeof(TDestination), out var plan) && plan.SupportsCompiledExecution)
             return (TDestination)plan.GetOrCompileBoxed()(source, null, false, 0, ctx)!;
 
         return (TDestination)ConvertValue(source, runtime, typeof(TDestination), null, 0, ctx, TypeDetails.Get(typeof(TDestination)), null)!;
@@ -115,7 +146,7 @@ public sealed class Mapper : TypedMapperOptions, IMapper
             return MapNull<TDestination>(typeof(object), ctx);
 
         var runtime = source.GetType();
-        if (configuration.TryPlan(new Pair(runtime, typeof(TDestination)), out var plan) && plan.SupportsCompiledExecution)
+        if (configuration.TryResolveRuntimePlan(runtime, typeof(TDestination), out var plan) && plan.SupportsCompiledExecution)
             return (TDestination)plan.GetOrCompileBoxed()(source, null, false, 0, ctx)!;
 
         return (TDestination)ConvertValue(source, runtime, typeof(TDestination), null, 0, ctx, TypeDetails.Get(typeof(TDestination)), null)!;
@@ -124,6 +155,55 @@ public sealed class Mapper : TypedMapperOptions, IMapper
     /// <inheritdoc />
     public override TDestination Map<TSource, TDestination>(TSource source, TDestination destination, Action<IMappingOperationOptions<TSource, TDestination>> options) =>
         MapTypedCore(source, destination, hasExisting: true, NewContext(options));
+
+    /// <inheritdoc />
+    public object Map(object? source, Type sourceType, Type destinationType) =>
+        MapRuntime(source, null, hasExisting: false, sourceType, destinationType, InitialContext())!;
+
+    /// <inheritdoc />
+    public object Map(object? source, object? destination, Type sourceType, Type destinationType) =>
+        MapRuntime(source, destination, hasExisting: true, sourceType, destinationType, InitialContext())!;
+
+    /// <inheritdoc />
+    public object Map(object? source, Type sourceType, Type destinationType, Action<IMappingOperationOptions<object, object>> opts) =>
+        MapRuntime(source, null, hasExisting: false, sourceType, destinationType, NewContext(opts))!;
+
+    /// <inheritdoc />
+    public object Map(object? source, object? destination, Type sourceType, Type destinationType, Action<IMappingOperationOptions<object, object>> opts) =>
+        MapRuntime(source, destination, hasExisting: true, sourceType, destinationType, NewContext(opts))!;
+
+    private object? MapRuntime(
+        object? source,
+        object? destination,
+        bool hasExisting,
+        Type sourceType,
+        Type destinationType,
+        ResolutionContext context)
+    {
+        ArgumentNullException.ThrowIfNull(sourceType);
+        ArgumentNullException.ThrowIfNull(destinationType);
+
+        if (source is null)
+        {
+            var dstDetails = TypeDetails.Get(destinationType);
+            if (dstDetails.CollectionKind != CollectionKind.None)
+                return MapCollection(null, dstDetails, sourceType, 0, context);
+            return hasExisting && destination is not null
+                ? destination
+                : (destinationType.IsValueType ? Activator.CreateInstance(destinationType) : null);
+        }
+
+        var runtime = source.GetType();
+        if (configuration.TryResolveRuntimePlan(runtime, destinationType, out var plan) && plan.SupportsCompiledExecution)
+            return plan.GetOrCompileBoxed()(source, destination, hasExisting, 0, context);
+
+        if (!ReferenceEquals(runtime, sourceType) &&
+            configuration.TryResolveRuntimePlan(sourceType, destinationType, out var declaredPlan) &&
+            declaredPlan.SupportsCompiledExecution)
+            return declaredPlan.GetOrCompileBoxed()(source, destination, hasExisting, 0, context);
+
+        return ConvertValue(source, sourceType, destinationType, hasExisting ? destination : null, 0, context, TypeDetails.Get(destinationType), null);
+    }
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     private TDestination MapTypedCore<TSource, TDestination>(
@@ -146,8 +226,7 @@ public sealed class Mapper : TypedMapperOptions, IMapper
             return exactPlan.GetOrCompileTyped<TSource, TDestination>()(source, destination, hasExisting, 0, context);
         }
 
-        if (!ReferenceEquals(runtime, typeof(TSource)) &&
-            configuration.TryPlan(new Pair(runtime, typeof(TDestination)), out var polyPlan) &&
+        if (configuration.TryResolveRuntimePlan(runtime, typeof(TDestination), out var polyPlan) &&
             polyPlan.SupportsCompiledExecution)
         {
             return (TDestination)polyPlan.GetOrCompileBoxed()(source, destination, hasExisting, 0, context)!;
@@ -192,11 +271,10 @@ public sealed class Mapper : TypedMapperOptions, IMapper
         }
 
         var runtime = source.GetType();
-        if (!ReferenceEquals(runtime, typeof(TSource)) &&
-            configuration.TryPlan(new Pair(runtime, typeof(TDestination)), out var runtimePlan))
+        if (configuration.TryResolveRuntimePlan(runtime, typeof(TDestination), out var runtimePlan) &&
+            runtimePlan.SupportsCompiledExecution)
         {
-            if (runtimePlan.SupportsCompiledExecution)
-                return (TDestination)runtimePlan.GetOrCompileBoxed()(source, null, false, depth, context)!;
+            return (TDestination)runtimePlan.GetOrCompileBoxed()(source, null, false, depth, context)!;
         }
 
         if (declaredPlan is not null && declaredPlan.SupportsCompiledExecution)
@@ -220,15 +298,18 @@ public sealed class Mapper : TypedMapperOptions, IMapper
         return result is null ? default! : (TDestination)result;
     }
 
-    private static ResolutionContext NewContext<TSource, TDestination>(Action<IMappingOperationOptions<TSource, TDestination>> configure)
+    private ResolutionContext NewContext<TSource, TDestination>(Action<IMappingOperationOptions<TSource, TDestination>> configure)
     {
         ArgumentNullException.ThrowIfNull(configure);
         var options = new OperationOptions<TSource, TDestination>();
         configure(options);
         return new ResolutionContext(
             options.Items,
+            serviceCtor: options.ServiceCtor ?? serviceCtor,
             perCallBeforeMap: options.BeforeMapAction,
-            perCallAfterMap: options.AfterMapAction);
+            perCallAfterMap: options.AfterMapAction,
+            mapper: this,
+            state: options.State);
     }
 
     internal static Type? EnumerableElement(Type type) => TypeDetails.Get(type).EnumerableElementType;
@@ -262,8 +343,8 @@ public sealed class Mapper : TypedMapperOptions, IMapper
 
         var runtime = source.GetType();
         var pair = new Pair(runtime, destination);
-        if (mayUsePlan && (configuration.TryPlan(pair, out var plan) ||
-            (!ReferenceEquals(runtime, declared) && configuration.TryPlan(new(declared, destination), out plan))))
+        if (mayUsePlan && (configuration.TryResolveRuntimePlan(runtime, destination, out var plan) ||
+            (!ReferenceEquals(runtime, declared) && configuration.TryResolveRuntimePlan(declared, destination, out plan))))
         {
             if (plan.SupportsCompiledExecution && frame is null)
                 return plan.GetOrCompileBoxed()(source, existing, existing is not null, depth, context);
