@@ -3,22 +3,34 @@ using System.Reflection;
 
 namespace AutoMapper;
 
+/// <summary>Configures profiles, maps, and assembly scanning for a <see cref="MapperConfiguration"/>.</summary>
 public interface IMapperConfigurationExpression
 {
+    /// <summary>Creates a mapping configuration between <typeparamref name="TSource"/> and <typeparamref name="TDestination"/>.</summary>
     IMappingExpression<TSource, TDestination> CreateMap<TSource, TDestination>();
+
+    /// <summary>Registers a <typeparamref name="TProfile"/> instance.</summary>
     void AddProfile<TProfile>() where TProfile : Profile, new();
+
+    /// <summary>Registers an existing <see cref="Profile"/> instance.</summary>
     void AddProfile(Profile profile);
+
+    /// <summary>Scans the given assemblies for concrete <see cref="Profile"/> types.</summary>
     void AddMaps(params Assembly[] assembliesToScan) =>
         throw new NotSupportedException("This configuration does not support assembly scanning.");
 }
 
+/// <summary>Untyped mapping configuration expression.</summary>
 public interface IMappingExpression
 {
+    /// <summary>Limits recursive traversal depth for this map.</summary>
     IMappingExpression MaxDepth(int depth);
 }
 
+/// <summary>Typed mapping configuration expression for <typeparamref name="TSource"/> to <typeparamref name="TDestination"/>.</summary>
 public interface IMappingExpression<TSource, TDestination>
 {
+    /// <summary>Configures a single destination member.</summary>
     IMappingExpression<TSource, TDestination> ForMember<TMember>(
         Expression<Func<TDestination, TMember>> destination,
         Action<IMemberConfigurationExpression<TSource, TDestination, TMember>> configure);
@@ -32,29 +44,38 @@ public interface IMappingExpression<TSource, TDestination>
     IMappingExpression<TSource, TDestination> AfterMap(Action<TSource, TDestination, ResolutionContext> action) =>
         throw new NotSupportedException("This mapping expression does not support AfterMap.");
 
+    /// <summary>Limits recursive traversal depth for this map.</summary>
     IMappingExpression<TSource, TDestination> MaxDepth(int depth) =>
         throw new NotSupportedException("This mapping expression does not support MaxDepth.");
 }
 
+/// <summary>Contextual member configuration methods kept on a base interface to preserve overload resolution.</summary>
 public interface IContextualMemberConfigurationExpression<TSource, TDestination, TMember>
 {
+    /// <summary>Maps the destination member using a contextual four-argument resolver.</summary>
     void MapFrom<TResult>(Func<TSource, TDestination, TMember, ResolutionContext, TResult> resolver) =>
         throw new NotSupportedException("This member configuration does not support contextual resolvers.");
 }
 
 // Keep the original overload on the more derived interface so legacy calls
 // such as MapFrom<TResult>(null) still bind to the expression overload.
+/// <summary>Configures how a destination member is mapped.</summary>
 public interface IMemberConfigurationExpression<TSource, TDestination, TMember>
     : IContextualMemberConfigurationExpression<TSource, TDestination, TMember>
 {
+    /// <summary>Maps the destination member from a source expression.</summary>
     void MapFrom<TResult>(Expression<Func<TSource, TResult>> source);
+
+    /// <summary>Ignores the destination member during mapping and validation.</summary>
     void Ignore();
 }
 
+/// <summary>Base class for grouping <see cref="CreateMap{TSource, TDestination}"/> configurations.</summary>
 public abstract class Profile
 {
     internal List<MapDefinition> Definitions { get; } = [];
 
+    /// <summary>Creates a mapping configuration between <typeparamref name="TSource"/> and <typeparamref name="TDestination"/>.</summary>
     public IMappingExpression<TSource, TDestination> CreateMap<TSource, TDestination>()
     {
         var definition = new MapDefinition(typeof(TSource), typeof(TDestination));
@@ -99,14 +120,23 @@ internal sealed class ConfigurationBuilder : Profile, IMapperConfigurationExpres
 }
 
 internal delegate object? MemberReader(object source, object target, PropertyInfo property, ResolutionContext context);
-internal sealed record MemberRule(Type SourceType, string Description, MemberReader? Read,
-    bool UsesRuntimeType = false, PropertyInfo? ConventionSource = null);
+
+internal sealed record MemberRule(
+    Type SourceType,
+    string Description,
+    MemberReader? Read,
+    bool UsesRuntimeType = false,
+    PropertyInfo? ConventionSource = null,
+    LambdaExpression? SourceExpression = null,
+    Delegate? TypedContextualResolver = null);
+
 internal sealed class MapDefinition(Type source, Type destination) : IMappingExpression
 {
     public Type Source { get; } = source;
     public Type Destination { get; } = destination;
     public Dictionary<string, MemberRule> Rules { get; } = [];
     public List<Action<object, object, ResolutionContext>> AfterMapActions { get; } = [];
+    public List<Delegate> TypedAfterMapActions { get; } = [];
     public int DepthLimit { get; private set; }
 
     internal MapDefinition CopyForConfiguration()
@@ -114,6 +144,7 @@ internal sealed class MapDefinition(Type source, Type destination) : IMappingExp
         var copy = new MapDefinition(Source, Destination) { DepthLimit = DepthLimit };
         foreach (var (name, rule) in Rules) copy.Rules.Add(name, rule);
         copy.AfterMapActions.AddRange(AfterMapActions);
+        copy.TypedAfterMapActions.AddRange(TypedAfterMapActions);
         return copy;
     }
 
@@ -124,14 +155,20 @@ internal sealed class MapDefinition(Type source, Type destination) : IMappingExp
     }
 }
 
+/// <summary>Describes a configured source-to-destination mapping.</summary>
 public sealed class TypeMap
 {
     private readonly MapDefinition definition;
 
     internal TypeMap(MapDefinition definition) => this.definition = definition;
 
+    /// <summary>Source CLR type.</summary>
     public Type SourceType => definition.Source;
+
+    /// <summary>Destination CLR type.</summary>
     public Type DestinationType => definition.Destination;
+
+    /// <summary>Configured recursion depth limit, or 0 when unrestricted.</summary>
     public int MaxDepth => definition.DepthLimit;
 }
 
@@ -146,6 +183,7 @@ internal sealed class MappingExpression<TSource, TDestination>(MapDefinition def
     public IMappingExpression<TSource, TDestination> AfterMap(Action<TSource, TDestination, ResolutionContext> action)
     {
         ArgumentNullException.ThrowIfNull(action);
+        definition.TypedAfterMapActions.Add(action);
         definition.AfterMapActions.Add((source, destination, context) =>
             action((TSource)source, (TDestination)destination, context));
         return this;
@@ -174,16 +212,18 @@ internal sealed class MemberOptions<TSource, TDestination, TMember>(Action<Membe
         set(new(typeof(TResult), "contextual resolver", (source, target, property, context) =>
             resolver((TSource)source, (TDestination)target,
                 property.GetMethod is null ? default! : (TMember)property.GetValue(target)!, context),
-            UsesRuntimeType: typeof(TResult) == typeof(object)));
+            UsesRuntimeType: typeof(TResult) == typeof(object),
+            TypedContextualResolver: resolver));
     }
 
     public void MapFrom<TResult>(Expression<Func<TSource, TResult>> source)
     {
+        ArgumentNullException.ThrowIfNull(source);
         var read = source.Compile();
         set(new(typeof(TResult), source.Body.ToString(), (value, _, _, _) =>
         {
             try { return read((TSource)value); }
             catch (NullReferenceException) { return default(TResult); }
-        }));
+        }, SourceExpression: source));
     }
 }
