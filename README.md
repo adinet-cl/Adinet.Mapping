@@ -1,6 +1,6 @@
 # Adinet.Mapping
 
-Adinet.Mapping is an independent MIT-licensed .NET 8+ object mapper. Version 0.1.0 targets the **source syntax of the AutoMapper 14 subset documented below**. It does not reference AutoMapper, claim affiliation, or replace its assembly for precompiled consumers.
+Adinet.Mapping is an independent MIT-licensed .NET 8+ object mapper. It provides a source-compatible replacement for the AutoMapper 14 core API with a unified expression-tree compiler, zero-reflection hot paths, and compile-time/startup diagnostics. It does not reference AutoMapper, claim affiliation, or replace its assembly for precompiled consumers.
 
 ## Install and migrate
 
@@ -12,13 +12,15 @@ Adinet.Mapping is an independent MIT-licensed .NET 8+ object mapper. Version 0.1
    ```
 
    For an unpublished build, add the directory containing the verified `.nupkg` as a local NuGet source first. Keep a source for the Microsoft dependency.
-3. Keep `using AutoMapper;`, rebuild, call `AssertConfigurationIsValid()` and run your application's mapping tests before switching traffic.
+3. Keep `using AutoMapper;`, rebuild, call `AssertConfigurationIsValid()` (and optionally `CompileMappings()`), and run your application's mapping tests before switching traffic.
 
 ```csharp
 using AutoMapper;
 
 var config = new MapperConfiguration(cfg => cfg.AddProfile<CustomerProfile>());
 config.AssertConfigurationIsValid();
+config.CompileMappings();
+
 var dto = config.CreateMapper().Map<CustomerDto>(new Customer { Id = 7, Name = "Ada" });
 Console.WriteLine(dto.DisplayName); // Ada
 Console.WriteLine(config.ExplainMap<Customer, CustomerDto>());
@@ -35,55 +37,31 @@ public class Customer { public int Id { get; set; } public string? Name { get; s
 public class CustomerDto { public int Id { get; set; } public string? DisplayName { get; set; } }
 ```
 
-In ASP.NET Core, `builder.Services.AddAutoMapper(typeof(CustomerProfile));` scans the marker's assembly. Inject `IMapper` as before. The package depends on Microsoft DI abstractions, not the ASP.NET Core shared runtime.
+In ASP.NET Core, `builder.Services.AddAutoMapper(typeof(CustomerProfile));` (alongside `Assembly[]`, `Action<IMapperConfigurationExpression>`, `Action<IServiceProvider, IMapperConfigurationExpression>`, and `ServiceLifetime` overloads) scans assemblies for `Profile` subclasses and registers `IValueResolver`, `IMemberValueResolver`, `IValueConverter`, `ITypeConverter`, and `IMappingAction` implementations automatically. Inject `IMapper` as before. The package depends on `Microsoft.Extensions.DependencyInjection.Abstractions` and includes XML documentation (`Adinet.Mapping.xml`), without depending on the ASP.NET Core shared runtime.
+
+## Engine & performance architecture
+
+- **Unified expression-tree compiler**: All maps—including convention properties, `ForMember` expressions, null-safe chained member paths, nested object graphs, constructors/records, and collections—compile to strongly typed delegates (`Func<TSource, TDestination, bool, int, ResolutionContext, TDestination>`) with zero boxing on typed `Map<TSource, TDestination>` calls.
+- **Zero-copy/low-allocation collection kernels**: Uses `CollectionsMarshal.AsSpan` and pre-sized arrays/lists with hoisted element delegates for `List<T>`, `T[]`, `HashSet<T>`, `Dictionary<TKey, TValue>`, and custom `ICollection<T>` destinations.
+- **O(1) dispatch & startup metadata cache**: Type metadata (`TypeDetails`) and flattening paths (`FlatteningResolver`) are cached per type, and runtime plan tables are stored in `FrozenDictionary` with reference-identity `Type` comparison.
 
 ## Compatibility boundary
 
-Use per-call items in a four-argument member resolver:
-`o.MapFrom((source, destination, previous, ctx) => (string)ctx.Items["label"])`.
-Pass the value with `mapper.Map<MyDto>(source, opts => opts.Items["label"] = "example")`.
-Nested maps and collection elements share that call's items, not those of other calls.
-Both `mapper.Map<Source, Dto>(source, null)` and
-`mapper.Map<Source, Dto>(source, opts => opts.Items["label"] = "example")`
-work with a regular DTO and a fully qualified mapper type, without importing AutoMapper extensions.
+- **Per-call options & context**: Supports `opts.Items`, `opts.State`, `opts.BeforeMap`, `opts.AfterMap`, `opts.ConstructServicesUsing`, `ResolutionContext.Mapper`, `ResolutionContext.TryGetItems`, and 2/3/4-argument contextual `MapFrom` resolvers.
+- **Constructors, records & flattening**: Automatically maps positional `record`s and parameterized constructors (including default parameters), `ConstructUsing`, `ForCtorParam`, `DisableCtorValidation`, `GetXxx()` getters, and recursive PascalCase flattening (`Customer.Address.City` → `CustomerAddressCity`).
+- **Rich member & map configuration**: Supports `ReverseMap()` (including `ForMember` and flattened `ForPath` reversal), `ForPath`, `ForAllMembers`, `ForMember(string, ...)`, `Condition`, `PreCondition`, `NullSubstitute`, `SetMappingOrder`, `BeforeMap`/`AfterMap` (2-arg, 3-arg, and `<TAction>`), `IValueResolver`, `IMemberValueResolver`, `IValueConverter`, `ITypeConverter` / `ConvertUsing`, `MemberList` (`Destination`, `Source`, `None`), `ForSourceMember`, `AllowNullCollections`, `AllowNullDestinationValues`, `AddGlobalIgnore`, and `ShouldMapProperty`.
+- **Polymorphism & cyclic graphs**: Supports `Include`, `IncludeBase`, `IncludeAllDerived`, `PreserveReferences()`, `MaxDepth` (including `AutoMapper.Internal.IProfileExpressionInternal.ForAllMaps`), non-generic `CreateMap(Type, Type)` and `Map(object?, Type, Type)` overloads, and `MapperConfigurationExpression`.
+- **Built-in conversions**: Handles `Nullable<T>` lifting/unwrapping, numeric conversions, `Enum` ↔ `Enum`/`string`/numeric conversions, `ToString()`, `string` parsing (`Guid`, primitives, dates), implicit/explicit conversion operators, `HashSet<T>`/`ISet<T>`, and `Dictionary<TKey, TValue>`/`IReadOnlyDictionary<TKey, TValue>`.
+- **Backwards-compatible interfaces**: Custom `IMapper` and `IMemberConfigurationExpression` implementations keep compiling; unsupported default-interface members throw `NotSupportedException`.
 
-Custom implementations of `IMemberConfigurationExpression` do
-not need to implement the contextual overload to keep compiling. If invoked
-on a custom implementation that does not support it, the overload throws
-`NotSupportedException`. The built-in mapper supports contextual resolvers.
-
-Use `.AfterMap((source, destination, context) => ...)` to run an action after
-member mapping. Actions run in registration order and receive the current
-map call's context. They can update a class instance, but a struct is passed
-as a copy by value, matching AutoMapper 14. Use `ForMember` to set properties
-reflected in the returned struct. Only the three-argument
-configuration overload is supported; per-call actions and `AfterMap<TAction>()`
-are not supported.
-
-Existing custom `IMapper` implementations can keep their original methods.
-Per-call options are supported by the built-in mapper; custom implementations
-that do not implement those overloads throw `NotSupportedException` when called.
-
-Use `cfg.AddMaps(assembly)` to discover concrete `Profile` classes. For
-startup code migrated from AutoMapper 14, the supported subset of
-`AutoMapper.Internal.IProfileExpressionInternal.ForAllMaps` can apply
-`MaxDepth` when `typeMap.MaxDepth == 0`. The configured limit counts
-repeated source/destination mappings on the active branch. The global rule
-does not change a profile reused in a different configuration. At the limit,
-recursive references are cut off and the built-in list conversion returns an
-empty list. An explicitly registered list map takes precedence and can produce
-a non-empty list.
-Other internal configuration APIs and attribute-based maps are not supported.
-
-| Supported in 0.1.0 | Not a drop-in replacement for |
+| Supported | Not a drop-in replacement for |
 | --- | --- |
-| `Profile`, `CreateMap`, generic or instance `AddProfile` | Open generic maps, inherited map configuration, assembly-name registration |
-| Same-name public instance properties; direct `ForMember`, `MapFrom`, `Ignore` | Fields, automatic flattening, custom naming, resolvers, automatic scalar coercion |
-| `Map<TDestination>`, `Map<TSource, TDestination>`, map into an existing object | Constructor parameters, mapping into existing child/collection instances, reference preservation |
-| Explicit nested maps; arrays and common list destinations; null collections become empty | Dictionaries, arbitrary collection types and cyclic graphs |
-| `AssertConfigurationIsValid`, `ExplainMap`, marker-type DI registration | `ProjectTo` / EF query translation, `ReverseMap`, binary compatibility |
-
-Use concrete destinations with a public parameterless constructor. Diagnostics describe the rules without reading application data. Validate at startup or in tests: unmapped members otherwise keep their destination values. For example, `Email: unmapped` means you can map it explicitly with `ForMember(d => d.Email, o => o.MapFrom(...))` or intentionally ignore it.
+| `Profile`, `CreateMap` (generic & `Type`), `ReverseMap`, `Include`/`IncludeBase`/`IncludeAllDerived` | `ProjectTo<T>()` / `IQueryable` EF Core SQL translation |
+| Convention properties, flattening (`CustomerAddressCity`, `GetXxx()`), `ForMember`, `ForPath`, `ForAllMembers` | Attribute-based maps (`[AutoMap]`, `[Ignore]`, `[SourceMember]`) |
+| Records & parameterized constructors (`ConstructUsing`, `ForCtorParam`), `ConvertUsing`, resolvers & converters | Open generic maps (`CreateMap(typeof(Src<>), typeof(Dst<>))`) |
+| `Condition`, `PreCondition`, `NullSubstitute`, `SetMappingOrder`, `BeforeMap`/`AfterMap`, `PreserveReferences`, `MaxDepth` | Custom `INamingConvention` (`snake_case`), dynamic `ProxyGenerator` |
+| `Map<TDestination>`, `Map<TSource, TDestination>`, non-generic `Map(object, Type, Type)`, built-in scalar/enum/collection conversions | `AssertConfigurationIsValid` on getter-only collections without `Ignore` |
+| `AssertConfigurationIsValid` (`MemberList.Destination`/`Source`/`None`), `ExplainMap`, `CompileMappings`, full DI registration | Binary compatibility with precompiled `AutoMapper.dll` consumers |
 
 ## Versioning and release tags
 

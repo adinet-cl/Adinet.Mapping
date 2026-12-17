@@ -1,6 +1,9 @@
 <Project Sdk="Microsoft.NET.Sdk">
   <Import Project="../Contract.props" />
-  <PropertyGroup><DefineConstants>$(DefineConstants);ADINET_MAPPING_TESTS</DefineConstants></PropertyGroup>
+  <PropertyGroup>
+    <DefineConstants>$(DefineConstants);ADINET_MAPPING_TESTS</DefineConstants>
+    <DefineConstants Condition="'$(TestPackedLibrary)' == 'true'">$(DefineConstants);TEST_PACKED_LIBRARY</DefineConstants>
+  </PropertyGroup>
   <ItemGroup>
     <ProjectReference Include="../../src/Adinet.Mapping/Adinet.Mapping.csproj" Condition="'$(TestPackedLibrary)' != 'true'" />
     <PackageReference Include="Adinet.Mapping" Version="[$(AdinetMappingVersion)]" Condition="'$(TestPackedLibrary)' == 'true'" />

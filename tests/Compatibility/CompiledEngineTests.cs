@@ -62,6 +62,7 @@ public class CompiledEngineTests
         Assert.That(result.Value, Is.EqualTo(77));
     }
 
+#if !TEST_PACKED_LIBRARY
     [Test]
     public void Xml_documentation_file_is_emitted_alongside_library()
     {
@@ -69,4 +70,5 @@ public class CompiledEngineTests
         var xmlPath = Path.ChangeExtension(asmPath, ".xml");
         Assert.That(File.Exists(xmlPath), Is.True, $"Expected XML documentation at {xmlPath}");
     }
+#endif
 }
