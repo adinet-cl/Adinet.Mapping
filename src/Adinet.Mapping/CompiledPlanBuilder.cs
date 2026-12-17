@@ -74,6 +74,68 @@ internal static class CompiledPlanBuilder
         return new CompiledPlanDelegates(typedDelegate, boxedDelegate);
     }
 
+    public static CompiledPlanDelegates? TryBuildDynamicPlan(
+        MapperConfiguration configuration,
+        Type sourceType,
+        Type destinationType)
+    {
+        if (sourceType == typeof(string))
+            return null;
+
+        var dstDetails = TypeDetails.Get(destinationType);
+        if (dstDetails.CollectionKind == CollectionKind.None)
+            return null;
+
+        var sourceParam = Expression.Parameter(sourceType, "source");
+        var existingParam = Expression.Parameter(destinationType, "existing");
+        var hasExistingParam = Expression.Parameter(typeof(bool), "hasExisting");
+        var depthParam = Expression.Parameter(typeof(int), "depth");
+        var contextParam = Expression.Parameter(typeof(ResolutionContext), "context");
+        var dummyAtLimit = Expression.Parameter(typeof(bool), "atLimit");
+
+        var collectionExpr = TryBuildCollectionExpression(
+            configuration,
+            sourceParam,
+            sourceType,
+            destinationType,
+            dstDetails,
+            Expression.Add(depthParam, Expression.Constant(1)),
+            contextParam,
+            dummyAtLimit,
+            hasDepthLimit: false,
+            allowNullCollections: configuration.DefaultAllowNullCollections);
+
+        if (collectionExpr is null)
+            return null;
+
+        var resultVar = Expression.Variable(destinationType, "result");
+        var body = Expression.Block(
+            [resultVar],
+            Expression.IfThen(
+                Expression.GreaterThan(depthParam, Expression.Constant(64)),
+                Expression.Call(ThrowDepthExceededMethod)),
+            Expression.Assign(resultVar, collectionExpr),
+            Expression.IfThen(
+                Expression.AndAlso(
+                    Expression.Equal(depthParam, Expression.Constant(0)),
+                    Expression.Property(contextParam, HasPerCallAfterProp)),
+                Expression.Call(
+                    contextParam,
+                    InvokePerCallAfterMethod,
+                    Expression.Convert(sourceParam, typeof(object)),
+                    Expression.Convert(resultVar, typeof(object)))),
+            resultVar);
+
+        var delegateType = typeof(Func<,,,,,>).MakeGenericType(
+            sourceType, destinationType, typeof(bool), typeof(int), typeof(ResolutionContext), destinationType);
+
+        var typedDelegate = Expression.Lambda(delegateType, body, sourceParam, existingParam, hasExistingParam, depthParam, contextParam)
+            .Compile();
+        var boxedBuilder = BoxedAdapterBuilderMethod.MakeGenericMethod(sourceType, destinationType);
+        var boxedDelegate = (Func<object, object?, bool, int, ResolutionContext, object?>)boxedBuilder.Invoke(null, [typedDelegate])!;
+        return new CompiledPlanDelegates(typedDelegate, boxedDelegate);
+    }
+
     private static Func<object, object?, bool, int, ResolutionContext, object?> CreateBoxedAdapter<TSource, TDestination>(
         Func<TSource, TDestination, bool, int, ResolutionContext, TDestination> typed)
     {

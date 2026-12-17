@@ -1,4 +1,6 @@
+using System.Collections.Concurrent;
 using System.Collections.Frozen;
+using System.Diagnostics.CodeAnalysis;
 using System.Linq.Expressions;
 using System.Reflection;
 using System.Runtime.CompilerServices;
@@ -218,8 +220,10 @@ public sealed class MapperConfiguration : IConfigurationProvider
     private readonly FrozenDictionary<Pair, MappingPlan> polymorphicDispatch;
     private readonly FrozenSet<Type> mappedDestinations;
     private readonly Dictionary<Type, List<Type>> polymorphicSourcesByDestination = [];
+    private readonly ConcurrentDictionary<Pair, CompiledPlanDelegates?> dynamicPlans = new(PairComparer.Instance);
 
     internal bool RequiresCallContext { get; }
+    internal bool DefaultAllowNullCollections { get; }
     internal Func<Type, object>? DefaultServiceCtor { get; }
 
     /// <summary>Initializes a new <see cref="MapperConfiguration"/> from the specified configuration delegate.</summary>
@@ -233,6 +237,7 @@ public sealed class MapperConfiguration : IConfigurationProvider
     {
         ArgumentNullException.ThrowIfNull(configurationExpression);
         DefaultServiceCtor = configurationExpression.ServiceCtor;
+        DefaultAllowNullCollections = configurationExpression.AllowNullCollections ?? false;
         configurationExpression.PrepareDefinitions();
 
         var destSet = new HashSet<Type>(configurationExpression.Definitions.Count);
@@ -611,6 +616,28 @@ public sealed class MapperConfiguration : IConfigurationProvider
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     internal bool TryPlan(Pair pair, out MappingPlan plan) => plans.TryGetValue(pair, out plan!);
+
+    internal bool TryGetOrCompileDynamicPlan(
+        Type sourceType,
+        Type destinationType,
+        [NotNullWhen(true)] out CompiledPlanDelegates? delegates)
+    {
+        if (!RuntimeFeature.IsDynamicCodeSupported)
+        {
+            delegates = null;
+            return false;
+        }
+
+        var key = new Pair(sourceType, destinationType);
+        if (!dynamicPlans.TryGetValue(key, out delegates))
+        {
+            delegates = dynamicPlans.GetOrAdd(
+                key,
+                static (k, self) => CompiledPlanBuilder.TryBuildDynamicPlan(self, k.Source, k.Destination),
+                this);
+        }
+        return delegates is not null;
+    }
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     internal bool TryResolveRuntimePlan(Type runtimeSource, Type destination, out MappingPlan plan)

@@ -127,6 +127,9 @@ public sealed class Mapper : TypedMapperOptions, IMapper
         if (configuration.TryResolveRuntimePlan(runtime, typeof(TDestination), out var plan) && plan.SupportsCompiledExecution)
             return (TDestination)plan.GetOrCompileBoxed()(source, null, false, 0, ctx)!;
 
+        if (configuration.TryGetOrCompileDynamicPlan(runtime, typeof(TDestination), out var dynPlan))
+            return (TDestination)dynPlan.Boxed(source, null, false, 0, ctx)!;
+
         return (TDestination)ConvertValue(source, runtime, typeof(TDestination), null, 0, ctx, TypeDetails.Get(typeof(TDestination)), null)!;
     }
 
@@ -148,6 +151,9 @@ public sealed class Mapper : TypedMapperOptions, IMapper
         var runtime = source.GetType();
         if (configuration.TryResolveRuntimePlan(runtime, typeof(TDestination), out var plan) && plan.SupportsCompiledExecution)
             return (TDestination)plan.GetOrCompileBoxed()(source, null, false, 0, ctx)!;
+
+        if (configuration.TryGetOrCompileDynamicPlan(runtime, typeof(TDestination), out var dynPlan))
+            return (TDestination)dynPlan.Boxed(source, null, false, 0, ctx)!;
 
         return (TDestination)ConvertValue(source, runtime, typeof(TDestination), null, 0, ctx, TypeDetails.Get(typeof(TDestination)), null)!;
     }
@@ -202,6 +208,9 @@ public sealed class Mapper : TypedMapperOptions, IMapper
             declaredPlan.SupportsCompiledExecution)
             return declaredPlan.GetOrCompileBoxed()(source, destination, hasExisting, 0, context);
 
+        if (configuration.TryGetOrCompileDynamicPlan(runtime, destinationType, out var dynPlan))
+            return dynPlan.Boxed(source, destination, hasExisting, 0, context);
+
         return ConvertValue(source, sourceType, destinationType, hasExisting ? destination : null, 0, context, TypeDetails.Get(destinationType), null);
     }
 
@@ -239,6 +248,14 @@ public sealed class Mapper : TypedMapperOptions, IMapper
             return declaredPlan.GetOrCompileTyped<TSource, TDestination>()(source, destination, hasExisting, 0, context);
         }
 
+        if (configuration.TryGetOrCompileDynamicPlan(runtime, typeof(TDestination), out var dynPlan))
+        {
+            if (ReferenceEquals(runtime, typeof(TSource)))
+                return Unsafe.As<Func<TSource, TDestination, bool, int, ResolutionContext, TDestination>>(dynPlan.Typed)(
+                    source, destination, hasExisting, 0, context);
+            return (TDestination)dynPlan.Boxed(source, destination, hasExisting, 0, context)!;
+        }
+
         return (TDestination)ConvertValue(
             source, typeof(TSource), typeof(TDestination),
             hasExisting ? destination : null, 0, context,
@@ -249,7 +266,10 @@ public sealed class Mapper : TypedMapperOptions, IMapper
     {
         var details = TypeDetails.Get(typeof(TDestination));
         if (details.CollectionKind != CollectionKind.None)
+        {
+            if (configuration.DefaultAllowNullCollections) return default!;
             return (TDestination)MapCollection(null, details, declaredSource, 0, context)!;
+        }
         return default!;
     }
 
