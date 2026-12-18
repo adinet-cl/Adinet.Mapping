@@ -113,6 +113,42 @@ public sealed class Mapper : TypedMapperOptions, IMapper
             ? new ResolutionContext(null, serviceCtor, mapper: this)
             : defaultContext;
 
+    internal bool TryGetFastNewDelegate<TSource, TDestination>(
+        [System.Diagnostics.CodeAnalysis.NotNullWhen(true)] out Func<TSource, ResolutionContext, TDestination>? fastNew,
+        [System.Diagnostics.CodeAnalysis.NotNullWhen(true)] out ResolutionContext? reusableContext)
+    {
+        if (!configuration.RequiresCallContext &&
+            configuration.TryPlan(new Pair(typeof(TSource), typeof(TDestination)), out var plan) &&
+            plan.SupportsCompiledExecution &&
+            !plan.PreserveReferences &&
+            plan.DepthLimit <= 0 &&
+            !configuration.HasPolymorphicSourcePlans(typeof(TSource), typeof(TDestination)))
+        {
+            fastNew = plan.GetOrCompileFastNew<TSource, TDestination>();
+            reusableContext = defaultContext;
+            return true;
+        }
+
+        fastNew = null;
+        reusableContext = null;
+        return false;
+    }
+
+    internal int MapSpanCore<TSource, TDestination>(ReadOnlySpan<TSource> source, Span<TDestination> destination)
+    {
+        if (TryGetFastNewDelegate<TSource, TDestination>(out var fastNew, out var sharedContext))
+        {
+            for (var i = 0; i < source.Length; i++)
+                destination[i] = fastNew(source[i], sharedContext);
+            return source.Length;
+        }
+
+        for (var i = 0; i < source.Length; i++)
+            destination[i] = MapTypedCore<TSource, TDestination>(source[i], default!, hasExisting: false, InitialContext());
+
+        return source.Length;
+    }
+
     internal override TDestination MapNew<TSource, TDestination>(TSource source, Action<IMappingOperationOptions<TSource, TDestination>> options) =>
         MapTypedCore<TSource, TDestination>(source, default!, hasExisting: false, NewContext(options));
 
