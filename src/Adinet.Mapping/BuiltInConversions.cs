@@ -49,6 +49,69 @@ internal static class BuiltInConversions
         return false;
     }
 
+    public static bool IsProvablyNonThrowingWidening(Type source, Type destination)
+    {
+        if (source == destination)
+            return true;
+
+        var srcUnderlying = Nullable.GetUnderlyingType(source);
+        var dstUnderlying = Nullable.GetUnderlyingType(destination);
+
+        // Nullable<T> -> non-nullable T can throw InvalidOperationException when null, and object/string conversions can allocate/fail.
+        if (srcUnderlying is not null && dstUnderlying is null)
+            return false;
+
+        var srcCore = srcUnderlying ?? source;
+        var dstCore = dstUnderlying ?? destination;
+
+        if (srcCore == dstCore)
+            return true;
+
+        return IsLosslessNumericWidening(srcCore, dstCore);
+    }
+
+    public static bool IsNarrowingConversion(Type source, Type destination)
+    {
+        var srcCore = Nullable.GetUnderlyingType(source) ?? source;
+        var dstCore = Nullable.GetUnderlyingType(destination) ?? destination;
+
+        if (srcCore == dstCore)
+            return false;
+
+        if (IsNumericType(srcCore) && IsNumericType(dstCore))
+            return !IsLosslessNumericWidening(srcCore, dstCore);
+
+        if (srcCore.IsEnum && IsNumericType(dstCore))
+            return !IsLosslessNumericWideningOrSame(Enum.GetUnderlyingType(srcCore), dstCore);
+
+        if (IsNumericType(srcCore) && dstCore.IsEnum)
+            return !IsLosslessNumericWideningOrSame(srcCore, Enum.GetUnderlyingType(dstCore));
+
+        return false;
+    }
+
+    public static bool CanParseFromString(Type destination) =>
+        GetParseMethod(Nullable.GetUnderlyingType(destination) ?? destination) is not null;
+
+    private static bool IsLosslessNumericWideningOrSame(Type source, Type destination) =>
+        source == destination || IsLosslessNumericWidening(source, destination);
+
+    private static bool IsLosslessNumericWidening(Type source, Type destination) =>
+        Type.GetTypeCode(source) switch
+        {
+            TypeCode.SByte => Type.GetTypeCode(destination) is TypeCode.Int16 or TypeCode.Int32 or TypeCode.Int64 or TypeCode.Single or TypeCode.Double or TypeCode.Decimal,
+            TypeCode.Byte => Type.GetTypeCode(destination) is TypeCode.Int16 or TypeCode.UInt16 or TypeCode.Int32 or TypeCode.UInt32 or TypeCode.Int64 or TypeCode.UInt64 or TypeCode.Single or TypeCode.Double or TypeCode.Decimal,
+            TypeCode.Int16 => Type.GetTypeCode(destination) is TypeCode.Int32 or TypeCode.Int64 or TypeCode.Single or TypeCode.Double or TypeCode.Decimal,
+            TypeCode.UInt16 => Type.GetTypeCode(destination) is TypeCode.Int32 or TypeCode.UInt32 or TypeCode.Int64 or TypeCode.UInt64 or TypeCode.Single or TypeCode.Double or TypeCode.Decimal,
+            TypeCode.Int32 => Type.GetTypeCode(destination) is TypeCode.Int64 or TypeCode.Double or TypeCode.Decimal,
+            TypeCode.UInt32 => Type.GetTypeCode(destination) is TypeCode.Int64 or TypeCode.UInt64 or TypeCode.Double or TypeCode.Decimal,
+            TypeCode.Int64 => Type.GetTypeCode(destination) is TypeCode.Decimal,
+            TypeCode.UInt64 => Type.GetTypeCode(destination) is TypeCode.Decimal,
+            TypeCode.Single => Type.GetTypeCode(destination) is TypeCode.Double,
+            TypeCode.Char => Type.GetTypeCode(destination) is TypeCode.UInt16 or TypeCode.Int32 or TypeCode.UInt32 or TypeCode.Int64 or TypeCode.UInt64 or TypeCode.Single or TypeCode.Double or TypeCode.Decimal,
+            _ => false
+        };
+
     public static Expression? TryBuildExpression(Expression sourceExpr, Type sourceType, Type destinationType)
     {
         if (sourceType == destinationType)

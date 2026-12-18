@@ -1,6 +1,7 @@
 using System.Collections;
 using System.Linq.Expressions;
 using System.Reflection;
+using System.Runtime.CompilerServices;
 using AutoMapper.Configuration;
 using static AutoMapper.MapperConfiguration;
 
@@ -65,6 +66,9 @@ internal static class CompiledPlanBuilder
     private static readonly MethodInfo BoxedAdapterBuilderMethod =
         typeof(CompiledPlanBuilder).GetMethod(nameof(CreateBoxedAdapter), BindingFlags.NonPublic | BindingFlags.Static)!;
 
+    private static readonly MethodInfo FastNewBuilderMethod =
+        typeof(CompiledPlanBuilder).GetMethod(nameof(BuildFastNewTypedCore), BindingFlags.NonPublic | BindingFlags.Static)!;
+
     public static CompiledPlanDelegates Build(MapperConfiguration configuration, MappingPlan plan)
     {
         var pair = plan.Pair;
@@ -72,6 +76,53 @@ internal static class CompiledPlanBuilder
         var boxedBuilder = BoxedAdapterBuilderMethod.MakeGenericMethod(pair.Source, pair.Destination);
         var boxedDelegate = (Func<object, object?, bool, int, ResolutionContext, object?>)boxedBuilder.Invoke(null, [typedDelegate])!;
         return new CompiledPlanDelegates(typedDelegate, boxedDelegate);
+    }
+
+    public static Func<TSource, ResolutionContext, TDestination> BuildFastNewTyped<TSource, TDestination>(
+        MapperConfiguration configuration,
+        MappingPlan plan)
+    {
+        var inliningStack = new HashSet<Pair>();
+        if (!CanInlineElementPlan(configuration, plan, inliningStack))
+        {
+            var typed = plan.GetOrCompileTyped<TSource, TDestination>();
+            return (source, context) => typed(source, default!, false, 0, context);
+        }
+
+        var method = FastNewBuilderMethod.MakeGenericMethod(typeof(TSource), typeof(TDestination));
+        return (Func<TSource, ResolutionContext, TDestination>)method.Invoke(null, [configuration, plan])!;
+    }
+
+    private static Func<TSource, ResolutionContext, TDestination> BuildFastNewTypedCore<TSource, TDestination>(
+        MapperConfiguration configuration,
+        MappingPlan plan)
+    {
+        var sourceParam = Expression.Parameter(typeof(TSource), "source");
+        var contextParam = Expression.Parameter(typeof(ResolutionContext), "context");
+        var depthParam = Expression.Constant(0);
+        var inliningStack = new HashSet<Pair> { plan.Pair };
+        var mappedExpr = BuildInlinedNewElementExpression(
+            configuration,
+            plan,
+            sourceParam,
+            depthParam,
+            contextParam,
+            inliningStack);
+
+        Expression body;
+        if (!typeof(TSource).IsValueType || Nullable.GetUnderlyingType(typeof(TSource)) is not null)
+        {
+            body = Expression.Condition(
+                Expression.Equal(sourceParam, Expression.Constant(null, typeof(TSource))),
+                Expression.Default(typeof(TDestination)),
+                mappedExpr);
+        }
+        else
+        {
+            body = mappedExpr;
+        }
+
+        return Expression.Lambda<Func<TSource, ResolutionContext, TDestination>>(body, sourceParam, contextParam).Compile();
     }
 
     public static CompiledPlanDelegates? TryBuildDynamicPlan(
@@ -93,6 +144,7 @@ internal static class CompiledPlanBuilder
         var contextParam = Expression.Parameter(typeof(ResolutionContext), "context");
         var dummyAtLimit = Expression.Parameter(typeof(bool), "atLimit");
 
+        var inliningStack = new HashSet<Pair>();
         var collectionExpr = TryBuildCollectionExpression(
             configuration,
             sourceParam,
@@ -103,7 +155,8 @@ internal static class CompiledPlanBuilder
             contextParam,
             dummyAtLimit,
             hasDepthLimit: false,
-            allowNullCollections: configuration.DefaultAllowNullCollections);
+            allowNullCollections: configuration.DefaultAllowNullCollections,
+            inliningStack);
 
         if (collectionExpr is null)
             return null;
@@ -179,6 +232,7 @@ internal static class CompiledPlanBuilder
         var preserveRefs = plan.PreserveReferences && !pair.Source.IsValueType && !pair.Destination.IsValueType;
         var returnLabel = Expression.Label(pair.Destination);
         var needsReturnLabel = plan.DepthLimit > 0 || preserveRefs;
+        var inliningStack = new HashSet<Pair> { pair };
 
         if (plan.DepthLimit > 0 || preserveRefs)
             bodyStatements.Add(Expression.Assign(contextParam, Expression.Call(EnsureMutableMethod, contextParam)));
@@ -220,7 +274,7 @@ internal static class CompiledPlanBuilder
                 Expression.Assign(depthParam, Expression.Constant(0))
             };
             AppendPlanBody(configuration, plan, pair, sourceParam, existingParam, hasExistingParam,
-                depthParam, contextParam, targetVar, atLimitVar, hasDepthLimit: true, preserveRefs, innerStatements);
+                depthParam, contextParam, targetVar, atLimitVar, hasDepthLimit: true, preserveRefs, inliningStack, innerStatements);
 
             bodyStatements.Add(Expression.TryFinally(
                 Expression.Block(innerStatements),
@@ -234,7 +288,7 @@ internal static class CompiledPlanBuilder
                 Expression.Call(ThrowDepthExceededMethod)));
 
             AppendPlanBody(configuration, plan, pair, sourceParam, existingParam, hasExistingParam,
-                depthParam, contextParam, targetVar, atLimitVar, hasDepthLimit: false, preserveRefs, bodyStatements);
+                depthParam, contextParam, targetVar, atLimitVar, hasDepthLimit: false, preserveRefs, inliningStack, bodyStatements);
             bodyStatements.Add(needsReturnLabel ? Expression.Label(returnLabel, targetVar) : targetVar);
         }
 
@@ -259,6 +313,7 @@ internal static class CompiledPlanBuilder
         ParameterExpression atLimitVar,
         bool hasDepthLimit,
         bool preserveRefs,
+        HashSet<Pair> inliningStack,
         List<Expression> statements)
     {
         if (plan.HasTypeConverter)
@@ -286,7 +341,7 @@ internal static class CompiledPlanBuilder
             return;
         }
 
-        var constructNew = BuildConstructionExpression(configuration, plan, pair, sourceParam, depthParam, contextParam);
+        var constructNew = BuildConstructionExpression(configuration, plan, pair, sourceParam, depthParam, contextParam, inliningStack);
         var useExistingCondition = pair.Destination.IsValueType
             ? (Expression)hasExistingParam
             : Expression.AndAlso(hasExistingParam, Expression.NotEqual(existingParam, Expression.Constant(null, pair.Destination)));
@@ -319,18 +374,25 @@ internal static class CompiledPlanBuilder
             var targetProp = binding.Target;
             var memberStatements = BuildMemberAssignmentStatements(
                 configuration, plan, pair, rule, targetProp, binding.MayUsePlan,
-                sourceParam, targetVar, depthParam, contextParam, atLimitVar, hasDepthLimit);
+                sourceParam, targetVar, depthParam, contextParam, atLimitVar, hasDepthLimit, inliningStack);
 
-            var catchEx = Expression.Parameter(typeof(Exception), "ex");
-            var wrappedCatch = Expression.Catch(
-                catchEx,
-                Expression.Call(
-                    ThrowMemberFailureMethod,
-                    Expression.Constant(pair),
-                    Expression.Constant(targetProp.Name),
-                    catchEx));
+            if (IsProvablyNonThrowingBinding(configuration, plan, binding))
+            {
+                statements.AddRange(memberStatements);
+            }
+            else
+            {
+                var catchEx = Expression.Parameter(typeof(Exception), "ex");
+                var wrappedCatch = Expression.Catch(
+                    catchEx,
+                    Expression.Call(
+                        ThrowMemberFailureMethod,
+                        Expression.Constant(pair),
+                        Expression.Constant(targetProp.Name),
+                        catchEx));
 
-            statements.Add(Expression.TryCatch(Expression.Block(memberStatements), wrappedCatch));
+                statements.Add(Expression.TryCatch(Expression.Block(memberStatements), wrappedCatch));
+            }
         }
 
         foreach (var pathBinding in plan.PathBindings)
@@ -340,7 +402,7 @@ internal static class CompiledPlanBuilder
 
             var pathBlock = BuildPathAssignmentBlock(
                 configuration, plan, pair, pathBinding,
-                sourceParam, targetVar, depthParam, contextParam, atLimitVar, hasDepthLimit);
+                sourceParam, targetVar, depthParam, contextParam, atLimitVar, hasDepthLimit, inliningStack);
 
             var catchEx = Expression.Parameter(typeof(Exception), "ex");
             var wrappedCatch = Expression.Catch(
@@ -363,7 +425,8 @@ internal static class CompiledPlanBuilder
         Pair pair,
         ParameterExpression sourceParam,
         ParameterExpression depthParam,
-        ParameterExpression contextParam)
+        ParameterExpression contextParam,
+        HashSet<Pair> inliningStack)
     {
         if (plan.ConstructUsingExpression is { } ctorLambda)
         {
@@ -415,7 +478,8 @@ internal static class CompiledPlanBuilder
                     atLimitVar: Expression.Parameter(typeof(bool)),
                     hasDepthLimit: false,
                     allowNullCollections: plan.AllowNullCollections,
-                    allowNullDestinationValues: plan.AllowNullDestinationValues);
+                    allowNullDestinationValues: plan.AllowNullDestinationValues,
+                    inliningStack);
             }
 
             return Expression.New(cp.Constructor, argExprs);
@@ -574,7 +638,8 @@ internal static class CompiledPlanBuilder
         ParameterExpression depthParam,
         ParameterExpression contextParam,
         ParameterExpression atLimitVar,
-        bool hasDepthLimit)
+        bool hasDepthLimit,
+        HashSet<Pair> inliningStack)
     {
         var rawSourceExpr = BuildRawSourceExpression(pair, rule, sourceParam, targetVar, targetProp, contextParam);
         var effectiveAllowNullCol = rule.AllowNullCollection ?? plan.AllowNullCollections;
@@ -586,7 +651,8 @@ internal static class CompiledPlanBuilder
                 configuration, rawSourceExpr, rule, targetProp.PropertyType,
                 mayUsePlan,
                 depthParam, contextParam, atLimitVar, hasDepthLimit,
-                effectiveAllowNullCol, plan.AllowNullDestinationValues);
+                effectiveAllowNullCol, plan.AllowNullDestinationValues,
+                inliningStack);
         }
         else
         {
@@ -602,7 +668,8 @@ internal static class CompiledPlanBuilder
                 atLimitVar,
                 hasDepthLimit,
                 effectiveAllowNullCol,
-                plan.AllowNullDestinationValues);
+                plan.AllowNullDestinationValues,
+                inliningStack);
         }
 
         Expression assignBlock;
@@ -645,7 +712,8 @@ internal static class CompiledPlanBuilder
         ParameterExpression depthParam,
         ParameterExpression contextParam,
         ParameterExpression atLimitVar,
-        bool hasDepthLimit)
+        bool hasDepthLimit,
+        HashSet<Pair> inliningStack)
     {
         var path = pathBinding.Path;
         var leafProp = path[^1];
@@ -664,7 +732,8 @@ internal static class CompiledPlanBuilder
             atLimitVar,
             hasDepthLimit,
             rule.AllowNullCollection ?? plan.AllowNullCollections,
-            plan.AllowNullDestinationValues);
+            plan.AllowNullDestinationValues,
+            inliningStack);
 
         var candVar = Expression.Variable(leafProp.PropertyType, "pathVal");
         var stmts = new List<Expression>
@@ -760,7 +829,8 @@ internal static class CompiledPlanBuilder
         ParameterExpression atLimitVar,
         bool hasDepthLimit,
         bool allowNullCollections,
-        bool allowNullDestinationValues)
+        bool allowNullDestinationValues,
+        HashSet<Pair> inliningStack)
     {
         var subVal = rule.NullSubstituteValue;
         var srcType = rawSourceExpr.Type;
@@ -783,7 +853,7 @@ internal static class CompiledPlanBuilder
                 return BuildMemberConversionExpression(
                     configuration, substituted, rule.SourceType, destinationType,
                     rule.UsesRuntimeType, mayUsePlan, depthParam, contextParam,
-                    atLimitVar, hasDepthLimit, allowNullCollections, allowNullDestinationValues);
+                    atLimitVar, hasDepthLimit, allowNullCollections, allowNullDestinationValues, inliningStack);
             }
 
             // Substitute at destination type when the substitute already targets destinationType.
@@ -791,7 +861,7 @@ internal static class CompiledPlanBuilder
             var convertedNonNull = BuildMemberConversionExpression(
                 configuration, tmpSrc, rule.SourceType, destinationType,
                 rule.UsesRuntimeType, mayUsePlan, depthParam, contextParam,
-                atLimitVar, hasDepthLimit, allowNullCollections, allowNullDestinationValues);
+                atLimitVar, hasDepthLimit, allowNullCollections, allowNullDestinationValues, inliningStack);
             var dstSubExpr = subVal is not null && destinationType.IsInstanceOfType(subVal)
                 ? (Expression)Expression.Constant(subVal, destinationType)
                 : Expression.Convert(Expression.Constant(subVal), destinationType);
@@ -808,7 +878,7 @@ internal static class CompiledPlanBuilder
         return BuildMemberConversionExpression(
             configuration, rawSourceExpr, rule.SourceType, destinationType,
             rule.UsesRuntimeType, mayUsePlan, depthParam, contextParam,
-            atLimitVar, hasDepthLimit, allowNullCollections, allowNullDestinationValues);
+            atLimitVar, hasDepthLimit, allowNullCollections, allowNullDestinationValues, inliningStack);
     }
 
     private static Expression BuildCombinedPreConditionExpression(
@@ -1009,7 +1079,8 @@ internal static class CompiledPlanBuilder
         ParameterExpression atLimitVar,
         bool hasDepthLimit,
         bool allowNullCollections,
-        bool allowNullDestinationValues)
+        bool allowNullDestinationValues,
+        HashSet<Pair> inliningStack)
     {
         var nextDepth = Expression.Add(depthParam, Expression.Constant(1));
 
@@ -1034,6 +1105,54 @@ internal static class CompiledPlanBuilder
 
             if (hasExactPlan && !hasPolymorphicDerived)
             {
+                if (CanInlineElementPlan(configuration, exactPlan!, inliningStack))
+                {
+                    var srcVar = Expression.Variable(declaredSourceType, "nsrc");
+                    var depthVar = Expression.Variable(typeof(int), "ndepth");
+                    var mappedExpr = BuildInlinedNewElementExpression(
+                        configuration, exactPlan!, srcVar, depthVar, contextParam, inliningStack);
+
+                    Expression? nullFallback = null;
+                    if (!declaredSourceType.IsValueType || Nullable.GetUnderlyingType(declaredSourceType) is not null)
+                    {
+                        if (!allowNullDestinationValues && !declaredSourceType.IsValueType && !destinationType.IsValueType)
+                        {
+                            var dstCtor = TypeDetails.Get(destinationType).ParameterlessConstructor;
+                            nullFallback = dstCtor is not null
+                                ? (Expression)Expression.New(dstCtor)
+                                : Expression.Constant(null, destinationType);
+                        }
+                        else
+                        {
+                            nullFallback = Expression.Default(destinationType);
+                        }
+                    }
+
+                    var guardAndMap = Expression.Block(
+                        [depthVar],
+                        Expression.Assign(depthVar, nextDepth),
+                        Expression.IfThen(
+                            Expression.GreaterThan(depthVar, Expression.Constant(64)),
+                            Expression.Call(ThrowDepthExceededMethod)),
+                        mappedExpr);
+
+                    if (nullFallback is not null)
+                    {
+                        return Expression.Block(
+                            [srcVar],
+                            Expression.Assign(srcVar, rawSourceExpr),
+                            Expression.Condition(
+                                Expression.Equal(srcVar, Expression.Constant(null, declaredSourceType)),
+                                nullFallback,
+                                guardAndMap));
+                    }
+
+                    return Expression.Block(
+                        [srcVar],
+                        Expression.Assign(srcVar, rawSourceExpr),
+                        guardAndMap);
+                }
+
                 Expression callPlan = Expression.Call(
                     InvokePlanTypedMethod.MakeGenericMethod(declaredSourceType, destinationType),
                     Expression.Constant(exactPlan!),
@@ -1079,7 +1198,7 @@ internal static class CompiledPlanBuilder
         {
             var collectionExpr = TryBuildCollectionExpression(
                 configuration, rawSourceExpr, declaredSourceType, destinationType, dstDetails,
-                nextDepth, contextParam, atLimitVar, hasDepthLimit, allowNullCollections);
+                nextDepth, contextParam, atLimitVar, hasDepthLimit, allowNullCollections, inliningStack);
             if (collectionExpr is not null)
                 return collectionExpr;
         }
@@ -1118,7 +1237,8 @@ internal static class CompiledPlanBuilder
         ParameterExpression contextParam,
         ParameterExpression atLimitVar,
         bool hasDepthLimit,
-        bool allowNullCollections)
+        bool allowNullCollections,
+        HashSet<Pair> inliningStack)
     {
         var srcDetails = TypeDetails.Get(sourceType);
         var allowNull = Expression.Constant(allowNullCollections);
@@ -1192,6 +1312,15 @@ internal static class CompiledPlanBuilder
         if (configuration.TryPlan(elemPair, out var directElemPlan) &&
             !configuration.HasPolymorphicSourcePlans(srcElem, dstElem))
         {
+            if (dstDetails.CollectionKind is CollectionKind.Array or CollectionKind.List &&
+                CanInlineElementPlan(configuration, directElemPlan!, inliningStack))
+            {
+                return BuildInlinedCollectionExpression(
+                    configuration, rawSourceExpr, sourceType, destinationType, dstDetails,
+                    srcElem, dstElem, directElemPlan!, nextDepth, contextParam,
+                    atLimitVar, hasDepthLimit, allowNullCollections, inliningStack);
+            }
+
             if (dstDetails.CollectionKind == CollectionKind.Array)
             {
                 var m = typeof(CollectionKernels).GetMethod(nameof(CollectionKernels.MapToArrayWithPlan))!.MakeGenericMethod(srcElem, dstElem);
@@ -1227,6 +1356,438 @@ internal static class CompiledPlanBuilder
 
         var resultCall = Expression.Call(kernelMethod, effectiveSeq, elemMapper, nextDepth, contextParam, allowNull);
         return resultCall.Type == destinationType ? resultCall : Expression.Convert(resultCall, destinationType);
+    }
+
+    private static bool IsProvablyNonThrowingBinding(MapperConfiguration configuration, MappingPlan plan, Binding binding)
+    {
+        if (binding.Rule is not { ProducerKind: MemberProducerKind.Convention, ConventionSource: { } srcProp } rule)
+            return false;
+
+        if (srcProp.GetMethod is not { } getter || !getter.IsDefined(typeof(CompilerGeneratedAttribute), inherit: false))
+            return false;
+
+        if (binding.Target.SetMethod is not { } setter || !setter.IsDefined(typeof(CompilerGeneratedAttribute), inherit: false))
+            return false;
+
+        if (rule.Conditions is { Count: > 0 } || rule.PreConditions is { Count: > 0 } || rule.HasNullSubstitute || rule.UsesRuntimeType)
+            return false;
+
+        if (!plan.AllowNullDestinationValues)
+            return false;
+
+        if (binding.MayUsePlan && configuration.HasAnyPlanForOrDerived(srcProp.PropertyType, binding.Target.PropertyType))
+            return false;
+
+        return srcProp.PropertyType == binding.Target.PropertyType ||
+               binding.Target.PropertyType.IsAssignableFrom(srcProp.PropertyType) ||
+               BuiltInConversions.IsProvablyNonThrowingWidening(srcProp.PropertyType, binding.Target.PropertyType);
+    }
+
+    private static bool CanUseMemberInitFastPath(MapperConfiguration configuration, MappingPlan plan)
+    {
+        if (plan.HasTypeConverter || plan.HasCustomConstruction || plan.ConstructorPlan is not null)
+            return false;
+
+        if (TypeDetails.Get(plan.Pair.Destination).ParameterlessConstructor is null)
+            return false;
+
+        if (plan.PathBindings.Length > 0 || plan.PreserveReferences || plan.DepthLimit > 0 || plan.HasConfiguredHooks)
+            return false;
+
+        foreach (var binding in plan.Bindings)
+        {
+            if (binding.CoveredByConstructor)
+                continue;
+
+            var rule = binding.Rule;
+            if (rule is null || rule.IsIgnored || !rule.HasProducer)
+                continue;
+
+            if (!IsProvablyNonThrowingBinding(configuration, plan, binding))
+                return false;
+        }
+
+        return true;
+    }
+
+    private static bool CanInlineElementPlan(MapperConfiguration configuration, MappingPlan elemPlan, HashSet<Pair> inliningStack)
+    {
+        if (inliningStack.Contains(elemPlan.Pair) || inliningStack.Count >= 2)
+            return false;
+
+        if (elemPlan.PreserveReferences || elemPlan.DepthLimit > 0 || elemPlan.HasTypeConverter || elemPlan.HasConfiguredHooks)
+            return false;
+
+        if (elemPlan.Bindings.Length + elemPlan.PathBindings.Length > 32)
+            return false;
+
+        return !configuration.HasPolymorphicSourcePlans(elemPlan.Pair.Source, elemPlan.Pair.Destination);
+    }
+
+    private static Expression BuildMemberInitFastPath(MappingPlan plan, Expression sourceExpr)
+    {
+        var ctor = TypeDetails.Get(plan.Pair.Destination).ParameterlessConstructor!;
+        var needsTemp = sourceExpr is not ParameterExpression;
+        var srcVar = sourceExpr as ParameterExpression ?? Expression.Variable(plan.Pair.Source, "msrc");
+
+        var memberBindings = new List<MemberBinding>(plan.Bindings.Length);
+        foreach (var binding in plan.Bindings)
+        {
+            if (binding.CoveredByConstructor)
+                continue;
+
+            var rule = binding.Rule;
+            if (rule is null || rule.IsIgnored || !rule.HasProducer)
+                continue;
+
+            Expression propExpr = Expression.Property(srcVar, rule.ConventionSource!);
+            var targetType = binding.Target.PropertyType;
+            Expression valExpr = propExpr.Type == targetType
+                ? propExpr
+                : BuiltInConversions.TryBuildExpression(propExpr, propExpr.Type, targetType)
+                  ?? ConvertIfNeeded(propExpr, targetType);
+
+            memberBindings.Add(Expression.Bind(binding.Target, valExpr));
+        }
+
+        var initExpr = Expression.MemberInit(Expression.New(ctor), memberBindings);
+        if (!needsTemp)
+            return initExpr;
+
+        return Expression.Block(
+            [srcVar],
+            Expression.Assign(srcVar, sourceExpr),
+            initExpr);
+    }
+
+    private static Expression BuildInlinedNewElementExpression(
+        MapperConfiguration configuration,
+        MappingPlan elemPlan,
+        Expression sourceExpr,
+        Expression depthExpr,
+        ParameterExpression contextParam,
+        HashSet<Pair> inliningStack)
+    {
+        var added = inliningStack.Add(elemPlan.Pair);
+        try
+        {
+            if (CanUseMemberInitFastPath(configuration, elemPlan))
+                return BuildMemberInitFastPath(elemPlan, sourceExpr);
+
+            var vars = new List<ParameterExpression>(4);
+            var stmts = new List<Expression>();
+
+            ParameterExpression srcVar;
+            if (sourceExpr is ParameterExpression sp)
+            {
+                srcVar = sp;
+            }
+            else
+            {
+                srcVar = Expression.Variable(elemPlan.Pair.Source, "isrc");
+                vars.Add(srcVar);
+                stmts.Add(Expression.Assign(srcVar, sourceExpr));
+            }
+
+            ParameterExpression depthVar;
+            if (depthExpr is ParameterExpression dp)
+            {
+                depthVar = dp;
+            }
+            else
+            {
+                depthVar = Expression.Variable(typeof(int), "idepth");
+                vars.Add(depthVar);
+                stmts.Add(Expression.Assign(depthVar, depthExpr));
+            }
+
+            var targetVar = Expression.Variable(elemPlan.Pair.Destination, "itgt");
+            var dummyAtLimit = Expression.Parameter(typeof(bool), "iatLimit");
+            vars.Add(targetVar);
+
+            var constructNew = BuildConstructionExpression(configuration, elemPlan, elemPlan.Pair, srcVar, depthVar, contextParam, inliningStack);
+            stmts.Add(Expression.Assign(targetVar, constructNew));
+
+            foreach (var binding in elemPlan.Bindings)
+            {
+                if (binding.CoveredByConstructor)
+                    continue;
+
+                var rule = binding.Rule;
+                if (rule is null || rule.IsIgnored || !rule.HasProducer)
+                    continue;
+
+                var targetProp = binding.Target;
+                var memberStatements = BuildMemberAssignmentStatements(
+                    configuration, elemPlan, elemPlan.Pair, rule, targetProp, binding.MayUsePlan,
+                    srcVar, targetVar, depthVar, contextParam, dummyAtLimit, hasDepthLimit: false, inliningStack);
+
+                if (IsProvablyNonThrowingBinding(configuration, elemPlan, binding))
+                {
+                    stmts.AddRange(memberStatements);
+                }
+                else
+                {
+                    var catchEx = Expression.Parameter(typeof(Exception), "ex");
+                    var wrappedCatch = Expression.Catch(
+                        catchEx,
+                        Expression.Call(
+                            ThrowMemberFailureMethod,
+                            Expression.Constant(elemPlan.Pair),
+                            Expression.Constant(targetProp.Name),
+                            catchEx));
+
+                    stmts.Add(Expression.TryCatch(Expression.Block(memberStatements), wrappedCatch));
+                }
+            }
+
+            foreach (var pathBinding in elemPlan.PathBindings)
+            {
+                if (pathBinding.Rule.IsIgnored || !pathBinding.Rule.HasProducer)
+                    continue;
+
+                var pathBlock = BuildPathAssignmentBlock(
+                    configuration, elemPlan, elemPlan.Pair, pathBinding,
+                    srcVar, targetVar, depthVar, contextParam, dummyAtLimit, hasDepthLimit: false, inliningStack);
+
+                var catchEx = Expression.Parameter(typeof(Exception), "ex");
+                var wrappedCatch = Expression.Catch(
+                    catchEx,
+                    Expression.Call(
+                        ThrowMemberFailureMethod,
+                        Expression.Constant(elemPlan.Pair),
+                        Expression.Constant(pathBinding.PathKey),
+                        catchEx));
+
+                stmts.Add(Expression.TryCatch(pathBlock, wrappedCatch));
+            }
+
+            stmts.Add(targetVar);
+            return Expression.Block(vars, stmts);
+        }
+        finally
+        {
+            if (added)
+                inliningStack.Remove(elemPlan.Pair);
+        }
+    }
+
+    private static Expression BuildInlinedCollectionExpression(
+        MapperConfiguration configuration,
+        Expression rawSourceExpr,
+        Type sourceType,
+        Type destinationType,
+        TypeDetails dstDetails,
+        Type srcElem,
+        Type dstElem,
+        MappingPlan directElemPlan,
+        Expression nextDepth,
+        ParameterExpression contextParam,
+        ParameterExpression atLimitVar,
+        bool hasDepthLimit,
+        bool allowNullCollections,
+        HashSet<Pair> inliningStack)
+    {
+        var isDestArray = dstDetails.CollectionKind == CollectionKind.Array;
+        var emptyExpr = isDestArray
+            ? ConvertIfNeeded(Expression.Constant(Array.CreateInstance(dstElem, 0), dstElem.MakeArrayType()), destinationType)
+            : ConvertIfNeeded(Expression.New(typeof(List<>).MakeGenericType(dstElem)), destinationType);
+        var nullResult = allowNullCollections
+            ? (Expression)Expression.Constant(null, destinationType)
+            : emptyExpr;
+
+        var srcVar = Expression.Variable(sourceType, "csrc");
+        var loopDepthVar = Expression.Variable(typeof(int), "cdepth");
+        var resultVar = Expression.Variable(destinationType, "cres");
+        var srcListType = typeof(List<>).MakeGenericType(srcElem);
+        var srcArrayType = srcElem.MakeArrayType();
+
+        Expression computeResult;
+        if (sourceType == srcListType)
+        {
+            computeResult = BuildInlinedIndexedCollectionLoop(
+                configuration, srcVar, isSourceArray: false, isDestArray,
+                destinationType, srcElem, dstElem, directElemPlan, loopDepthVar, contextParam, emptyExpr, inliningStack);
+        }
+        else if (sourceType == srcArrayType)
+        {
+            computeResult = BuildInlinedIndexedCollectionLoop(
+                configuration, srcVar, isSourceArray: true, isDestArray,
+                destinationType, srcElem, dstElem, directElemPlan, loopDepthVar, contextParam, emptyExpr, inliningStack);
+        }
+        else
+        {
+            var seqType = typeof(IEnumerable<>).MakeGenericType(srcElem);
+            var typedSeq = seqType.IsAssignableFrom(sourceType)
+                ? (Expression)srcVar
+                : Expression.TypeAs(srcVar, seqType);
+
+            var kernelName = isDestArray
+                ? nameof(CollectionKernels.MapToArrayWithPlan)
+                : nameof(CollectionKernels.MapToListWithPlan);
+            var kernelCall = ConvertIfNeeded(
+                Expression.Call(
+                    typeof(CollectionKernels).GetMethod(kernelName)!.MakeGenericMethod(srcElem, dstElem),
+                    typedSeq,
+                    Expression.Constant(directElemPlan),
+                    loopDepthVar,
+                    contextParam,
+                    Expression.Constant(allowNullCollections)),
+                destinationType);
+
+            var listVar = Expression.Variable(srcListType, "slist");
+            var arrVar = Expression.Variable(srcArrayType, "sarr");
+            var listBranch = Expression.Block(
+                [listVar],
+                Expression.Assign(listVar, Expression.Convert(srcVar, srcListType)),
+                BuildInlinedIndexedCollectionLoop(
+                    configuration, listVar, isSourceArray: false, isDestArray,
+                    destinationType, srcElem, dstElem, directElemPlan, loopDepthVar, contextParam, emptyExpr, inliningStack));
+            var arrBranch = Expression.Block(
+                [arrVar],
+                Expression.Assign(arrVar, Expression.Convert(srcVar, srcArrayType)),
+                BuildInlinedIndexedCollectionLoop(
+                    configuration, arrVar, isSourceArray: true, isDestArray,
+                    destinationType, srcElem, dstElem, directElemPlan, loopDepthVar, contextParam, emptyExpr, inliningStack));
+
+            computeResult = Expression.Condition(
+                Expression.TypeIs(srcVar, srcListType),
+                listBranch,
+                Expression.Condition(
+                    Expression.TypeIs(srcVar, srcArrayType),
+                    arrBranch,
+                    kernelCall));
+        }
+
+        Expression? skipCond = null;
+        if (!sourceType.IsValueType)
+            skipCond = Expression.Equal(srcVar, Expression.Constant(null, sourceType));
+
+        if (hasDepthLimit && dstDetails.CollectionKind != CollectionKind.Array)
+        {
+            skipCond = skipCond is null
+                ? atLimitVar
+                : Expression.OrElse(skipCond, atLimitVar);
+        }
+
+        var mapBlock = Expression.Block(
+            [loopDepthVar],
+            Expression.Assign(loopDepthVar, nextDepth),
+            Expression.IfThen(
+                Expression.GreaterThan(loopDepthVar, Expression.Constant(64)),
+                Expression.Call(ThrowDepthExceededMethod)),
+            Expression.Assign(resultVar, computeResult));
+
+        var stmts = new List<Expression>(3)
+        {
+            Expression.Assign(srcVar, rawSourceExpr),
+            skipCond is null
+                ? mapBlock
+                : Expression.IfThenElse(
+                    skipCond,
+                    Expression.Assign(resultVar, nullResult),
+                    mapBlock),
+            resultVar
+        };
+
+        return Expression.Block([srcVar, resultVar], stmts);
+    }
+
+    private static Expression BuildInlinedIndexedCollectionLoop(
+        MapperConfiguration configuration,
+        ParameterExpression typedSourceVar,
+        bool isSourceArray,
+        bool isDestArray,
+        Type destinationType,
+        Type srcElem,
+        Type dstElem,
+        MappingPlan directElemPlan,
+        ParameterExpression loopDepthVar,
+        ParameterExpression contextParam,
+        Expression emptyExpr,
+        HashSet<Pair> inliningStack)
+    {
+        var countVar = Expression.Variable(typeof(int), "cnt");
+        var idxVar = Expression.Variable(typeof(int), "i");
+        var itemVar = Expression.Variable(srcElem, "item");
+        var breakLabel = Expression.Label("loopEnd");
+
+        Expression countExpr;
+        Expression readItemExpr;
+        if (isSourceArray)
+        {
+            countExpr = Expression.ArrayLength(typedSourceVar);
+            readItemExpr = Expression.ArrayIndex(typedSourceVar, idxVar);
+        }
+        else
+        {
+            var srcListType = typeof(List<>).MakeGenericType(srcElem);
+            countExpr = Expression.Property(typedSourceVar, srcListType.GetProperty(nameof(List<int>.Count))!);
+            readItemExpr = Expression.Call(typedSourceVar, srcListType.GetProperty("Item")!.GetMethod!, idxVar);
+        }
+
+        var mappedExpr = BuildInlinedNewElementExpression(
+            configuration, directElemPlan, itemVar, loopDepthVar, contextParam, inliningStack);
+
+        if (!srcElem.IsValueType || Nullable.GetUnderlyingType(srcElem) is not null)
+        {
+            mappedExpr = Expression.Condition(
+                Expression.Equal(itemVar, Expression.Constant(null, srcElem)),
+                Expression.Default(dstElem),
+                mappedExpr);
+        }
+
+        if (isDestArray)
+        {
+            var dstArrType = dstElem.MakeArrayType();
+            var dstArrVar = Expression.Variable(dstArrType, "darr");
+            var resArrVar = Expression.Variable(destinationType, "rarr");
+
+            var fillLoop = Expression.Block(
+                [dstArrVar, idxVar, itemVar],
+                Expression.Assign(dstArrVar, Expression.NewArrayBounds(dstElem, countVar)),
+                Expression.Assign(idxVar, Expression.Constant(0)),
+                Expression.Loop(
+                    Expression.IfThenElse(
+                        Expression.LessThan(idxVar, countVar),
+                        Expression.Block(
+                            Expression.Assign(itemVar, readItemExpr),
+                            Expression.Assign(Expression.ArrayAccess(dstArrVar, idxVar), mappedExpr),
+                            Expression.PreIncrementAssign(idxVar)),
+                        Expression.Break(breakLabel)),
+                    breakLabel),
+                Expression.Assign(resArrVar, ConvertIfNeeded(dstArrVar, destinationType)));
+
+            return Expression.Block(
+                [countVar, resArrVar],
+                Expression.Assign(countVar, countExpr),
+                Expression.IfThenElse(
+                    Expression.Equal(countVar, Expression.Constant(0)),
+                    Expression.Assign(resArrVar, emptyExpr),
+                    fillLoop),
+                resArrVar);
+        }
+
+        var dstListType = typeof(List<>).MakeGenericType(dstElem);
+        var listCtor = dstListType.GetConstructor([typeof(int)])!;
+        var addMethod = dstListType.GetMethod(nameof(List<int>.Add), [dstElem])!;
+        var dstListVar = Expression.Variable(dstListType, "dlist");
+
+        return Expression.Block(
+            [countVar, dstListVar, idxVar, itemVar],
+            Expression.Assign(countVar, countExpr),
+            Expression.Assign(dstListVar, Expression.New(listCtor, countVar)),
+            Expression.Assign(idxVar, Expression.Constant(0)),
+            Expression.Loop(
+                Expression.IfThenElse(
+                    Expression.LessThan(idxVar, countVar),
+                    Expression.Block(
+                        Expression.Assign(itemVar, readItemExpr),
+                        Expression.Call(dstListVar, addMethod, mappedExpr),
+                        Expression.PreIncrementAssign(idxVar)),
+                    Expression.Break(breakLabel)),
+                breakLabel),
+            ConvertIfNeeded(dstListVar, destinationType));
     }
 
     private static Expression WrapSkipListItems(Expression seqExpr, ParameterExpression atLimitVar, bool hasDepthLimit)

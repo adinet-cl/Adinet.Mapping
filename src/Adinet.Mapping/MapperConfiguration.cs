@@ -93,6 +93,7 @@ public sealed class MapperConfiguration : IConfigurationProvider
         private readonly Lazy<CompiledPlanDelegates>? compiledLazy;
         private Delegate? fastTyped;
         private Func<object, object?, bool, int, ResolutionContext, object?>? fastBoxed;
+        private Delegate? fastNew;
 
         public MappingPlan(
             MapperConfiguration owner,
@@ -188,6 +189,10 @@ public sealed class MapperConfiguration : IConfigurationProvider
         public bool HasCustomConstruction =>
             ConstructUsingExpression is not null || ConstructUsingDelegate is not null;
 
+        public bool HasConfiguredHooks =>
+            BeforeMapActions.Length > 0 || TypedBeforeMapActions.Length > 0 || BeforeMapServiceTypes.Length > 0 ||
+            AfterMapActions.Length > 0 || TypedAfterMapActions.Length > 0 || AfterMapServiceTypes.Length > 0;
+
         public bool SupportsCompiledExecution => compiledLazy is not null;
 
         private CompiledPlanDelegates BuildDelegates()
@@ -203,6 +208,18 @@ public sealed class MapperConfiguration : IConfigurationProvider
         {
             var cached = Volatile.Read(ref fastTyped) ?? compiledLazy!.Value.Typed;
             return Unsafe.As<Func<TSource, TDestination, bool, int, ResolutionContext, TDestination>>(cached);
+        }
+
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        public Func<TSource, ResolutionContext, TDestination> GetOrCompileFastNew<TSource, TDestination>()
+        {
+            var cached = Volatile.Read(ref fastNew);
+            if (cached is not null)
+                return Unsafe.As<Func<TSource, ResolutionContext, TDestination>>(cached);
+
+            var built = CompiledPlanBuilder.BuildFastNewTyped<TSource, TDestination>(owner, this);
+            var existing = Interlocked.CompareExchange(ref fastNew, built, null);
+            return Unsafe.As<Func<TSource, ResolutionContext, TDestination>>(existing ?? built);
         }
 
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
@@ -222,6 +239,8 @@ public sealed class MapperConfiguration : IConfigurationProvider
     private readonly Dictionary<Type, List<Type>> polymorphicSourcesByDestination = [];
     private readonly ConcurrentDictionary<Pair, CompiledPlanDelegates?> dynamicPlans = new(PairComparer.Instance);
 
+    internal FrozenDictionary<Pair, MappingPlan> Plans => plans;
+    internal FrozenDictionary<Pair, MappingPlan> PolymorphicDispatch => polymorphicDispatch;
     internal bool RequiresCallContext { get; }
     internal bool DefaultAllowNullCollections { get; }
     internal Func<Type, object>? DefaultServiceCtor { get; }
