@@ -1388,7 +1388,7 @@ internal static class CompiledPlanBuilder
         if (plan.HasTypeConverter || plan.HasCustomConstruction || plan.ConstructorPlan is not null)
             return false;
 
-        if (TypeDetails.Get(plan.Pair.Destination).ParameterlessConstructor is null)
+        if (!plan.Pair.Destination.IsValueType && TypeDetails.Get(plan.Pair.Destination).ParameterlessConstructor is null)
             return false;
 
         if (plan.PathBindings.Length > 0 || plan.PreserveReferences || plan.DepthLimit > 0 || plan.HasConfiguredHooks)
@@ -1426,7 +1426,8 @@ internal static class CompiledPlanBuilder
 
     private static Expression BuildMemberInitFastPath(MappingPlan plan, Expression sourceExpr)
     {
-        var ctor = TypeDetails.Get(plan.Pair.Destination).ParameterlessConstructor!;
+        var ctor = TypeDetails.Get(plan.Pair.Destination).ParameterlessConstructor;
+        var newExpr = ctor is not null ? Expression.New(ctor) : Expression.New(plan.Pair.Destination);
         var needsTemp = sourceExpr is not ParameterExpression;
         var srcVar = sourceExpr as ParameterExpression ?? Expression.Variable(plan.Pair.Source, "msrc");
 
@@ -1450,7 +1451,7 @@ internal static class CompiledPlanBuilder
             memberBindings.Add(Expression.Bind(binding.Target, valExpr));
         }
 
-        var initExpr = Expression.MemberInit(Expression.New(ctor), memberBindings);
+        var initExpr = Expression.MemberInit(newExpr, memberBindings);
         if (!needsTemp)
             return initExpr;
 
@@ -1741,31 +1742,28 @@ internal static class CompiledPlanBuilder
         {
             var dstArrType = dstElem.MakeArrayType();
             var dstArrVar = Expression.Variable(dstArrType, "darr");
-            var resArrVar = Expression.Variable(destinationType, "rarr");
+            var retLabel = Expression.Label(destinationType);
 
-            var fillLoop = Expression.Block(
-                [dstArrVar, idxVar, itemVar],
+            var body = Expression.Block(
+                [countVar, dstArrVar, idxVar, itemVar],
+                Expression.Assign(countVar, countExpr),
+                Expression.IfThen(
+                    Expression.Equal(countVar, Expression.Constant(0)),
+                    Expression.Return(retLabel, emptyExpr)),
                 Expression.Assign(dstArrVar, Expression.NewArrayBounds(dstElem, countVar)),
                 Expression.Assign(idxVar, Expression.Constant(0)),
                 Expression.Loop(
                     Expression.IfThenElse(
-                        Expression.LessThan(idxVar, countVar),
+                        Expression.LessThan(idxVar, Expression.ArrayLength(dstArrVar)),
                         Expression.Block(
                             Expression.Assign(itemVar, readItemExpr),
                             Expression.Assign(Expression.ArrayAccess(dstArrVar, idxVar), mappedExpr),
                             Expression.PreIncrementAssign(idxVar)),
                         Expression.Break(breakLabel)),
                     breakLabel),
-                Expression.Assign(resArrVar, ConvertIfNeeded(dstArrVar, destinationType)));
+                Expression.Label(retLabel, ConvertIfNeeded(dstArrVar, destinationType)));
 
-            return Expression.Block(
-                [countVar, resArrVar],
-                Expression.Assign(countVar, countExpr),
-                Expression.IfThenElse(
-                    Expression.Equal(countVar, Expression.Constant(0)),
-                    Expression.Assign(resArrVar, emptyExpr),
-                    fillLoop),
-                resArrVar);
+            return body;
         }
 
         var dstListType = typeof(List<>).MakeGenericType(dstElem);
