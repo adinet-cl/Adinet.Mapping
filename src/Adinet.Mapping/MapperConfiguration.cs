@@ -27,6 +27,14 @@ public interface IConfigurationProvider
 
     /// <summary>Eagerly compiles all mapping execution plans.</summary>
     void CompileMappings() { }
+
+    /// <summary>Performs a static audit of all configured maps, detecting errors, reference cycles, and lossy conversions.</summary>
+    ConfigurationAnalysisReport AnalyzeConfiguration() =>
+        throw new NotSupportedException("This configuration provider does not support configuration analysis.");
+
+    /// <summary>Returns a formatted diagnostic explanation for every configured map.</summary>
+    string ExplainAllMaps() =>
+        throw new NotSupportedException("This configuration provider does not support explaining all maps.");
 }
 
 /// <summary>Compiled mapping configuration built from profiles and map expressions.</summary>
@@ -698,7 +706,45 @@ public sealed class MapperConfiguration : IConfigurationProvider
     {
         var pair = new Pair(typeof(TSource), typeof(TDestination));
         if (!TryPlan(pair, out var plan)) throw new AutoMapperConfigurationException($"No map for {pair}.");
+        return string.Join(Environment.NewLine, ExplainPlanLines(pair, plan));
+    }
 
+    /// <inheritdoc />
+    public string ExplainAllMaps()
+    {
+        var ordered = plans.Keys
+            .OrderBy(static p => p.Source.FullName ?? p.Source.Name, StringComparer.Ordinal)
+            .ThenBy(static p => p.Destination.FullName ?? p.Destination.Name, StringComparer.Ordinal);
+
+        var blocks = new List<string>(plans.Count);
+        foreach (var pair in ordered)
+        {
+            var plan = plans[pair];
+            var header = $"=== {pair} ===";
+            var flags = new List<string>();
+            if (plan.MemberList != MemberList.Destination)
+                flags.Add($"MemberList={plan.MemberList}");
+            if (plan.PreserveReferences)
+                flags.Add("PreserveReferences");
+            if (plan.DepthLimit > 0)
+                flags.Add($"MaxDepth={plan.DepthLimit}");
+            if (flags.Count > 0)
+                header = $"{header} [{string.Join(", ", flags)}]";
+
+            var lines = new List<string> { header };
+            lines.AddRange(ExplainPlanLines(pair, plan));
+            blocks.Add(string.Join(Environment.NewLine, lines));
+        }
+
+        return string.Join(Environment.NewLine + Environment.NewLine, blocks);
+    }
+
+    /// <inheritdoc />
+    public ConfigurationAnalysisReport AnalyzeConfiguration() =>
+        ConfigurationDiagnostics.Analyze(this);
+
+    private static List<string> ExplainPlanLines(Pair pair, MappingPlan plan)
+    {
         var lines = new List<string>(plan.Bindings.Length + plan.PathBindings.Length + 2);
         if (plan.HasTypeConverter)
             lines.Add($"{pair}: custom type converter");
@@ -732,74 +778,23 @@ public sealed class MapperConfiguration : IConfigurationProvider
                 : $"{p.PathKey} <- {p.Rule.Description}");
         }
 
-        return string.Join(Environment.NewLine, lines);
+        return lines;
     }
 
     /// <inheritdoc />
     public void AssertConfigurationIsValid()
     {
-        var problems = new List<string>();
-        foreach (var (pair, plan) in plans)
+        var errors = ConfigurationDiagnostics.CollectValidationErrors(this);
+        if (errors.Count > 0)
         {
-            if (plan.HasTypeConverter)
-                continue;
-
-            var dstDetails = TypeDetails.Get(pair.Destination);
-
-            if (!plan.HasCustomConstruction)
-            {
-                if (plan.ConstructorPlan is { } cp)
-                {
-                    if (!cp.IsSatisfied && !plan.DisableCtorValidation)
-                        problems.Add(cp.FailureReason ?? $"{pair}: constructor parameters could not be mapped.");
-                }
-                else if (!dstDetails.CanConstructWithParameterlessCtor)
-                {
-                    problems.Add($"{pair}: a concrete destination with a public parameterless constructor is required.");
-                }
-            }
-
-            if (plan.MemberList == MemberList.None)
-                continue;
-
-            if (plan.MemberList == MemberList.Source)
-            {
-                var mappedSources = CollectMappedSourceNames(plan);
-                foreach (var srcProp in TypeDetails.Get(pair.Source).ReadableProperties)
-                {
-                    if (plan.IgnoredSourceMembers.Contains(srcProp.Name))
-                        continue;
-                    if (plan.ShouldMapProperty is not null && !plan.ShouldMapProperty(srcProp))
-                        continue;
-                    if (!mappedSources.Contains(srcProp.Name))
-                        problems.Add($"{pair}: unmapped source member {srcProp.Name}; use ForSourceMember with DoNotValidate or map it.");
-                }
-                continue;
-            }
-
-            foreach (var binding in plan.Bindings)
-            {
-                var target = binding.Target;
-                var rule = binding.Rule;
-                if (binding.CoveredByConstructor)
-                    continue;
-                if (rule is null)
-                {
-                    if (!plan.PathCoveredRootProperties.Contains(target.Name))
-                        problems.Add($"{pair}.{target.Name}: unmapped; use ForMember with MapFrom or Ignore.");
-                }
-                else if (!rule.IsIgnored && !rule.UsesRuntimeType &&
-                    rule.ProducerKind is not (MemberProducerKind.ValueResolver or MemberProducerKind.MemberValueResolver or MemberProducerKind.ValueConverter) &&
-                    !CanMap(rule.SourceType, target.PropertyType))
-                {
-                    problems.Add($"{pair}.{target.Name}: no conversion from {rule.SourceType.Name} to {target.PropertyType.Name}; configure a map or use MapFrom.");
-                }
-            }
+            var messages = new string[errors.Count];
+            for (var i = 0; i < errors.Count; i++)
+                messages[i] = errors[i].Message;
+            throw new AutoMapperConfigurationException(string.Join(Environment.NewLine, messages));
         }
-        if (problems.Count > 0) throw new AutoMapperConfigurationException(string.Join(Environment.NewLine, problems));
     }
 
-    private static HashSet<string> CollectMappedSourceNames(MappingPlan plan)
+    internal static HashSet<string> CollectMappedSourceNames(MappingPlan plan)
     {
         var names = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
 
@@ -851,7 +846,7 @@ public sealed class MapperConfiguration : IConfigurationProvider
         }
     }
 
-    private bool CanMap(Type source, Type destination)
+    internal bool CanMap(Type source, Type destination)
     {
         if (plans.ContainsKey(new(source, destination)) || polymorphicDispatch.ContainsKey(new(source, destination)))
             return true;
