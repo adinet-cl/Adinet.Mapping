@@ -8,7 +8,7 @@ Adinet.Mapping is an independent MIT-licensed .NET 8+ object mapper. It provides
 2. With the .NET 8 SDK or newer, install the package from a configured feed that contains the release:
 
    ```sh
-   dotnet add package Adinet.Mapping --version 0.1.0
+   dotnet add package Adinet.Mapping --version 0.2.0
    ```
 
    For an unpublished build, add the directory containing the verified `.nupkg` as a local NuGet source first. Keep a source for the Microsoft dependency.
@@ -67,7 +67,7 @@ In ASP.NET Core, `builder.Services.AddAutoMapper(typeof(CustomerProfile));` (alo
 
 The package version is defined once in `Directory.Build.props`. A release tag
 `vX.Y.Z` must point to the exact commit used to build package version `X.Y.Z`.
-Prereleases use matching names such as `v0.1.0-rc.2` and `0.1.0-rc.2`.
+Prereleases use matching names such as `v0.2.0-rc.1` and `0.2.0-rc.1`.
 Use annotated tags only after checking the final package on the supported runtimes.
 Never move or overwrite a published tag or reuse a published package version;
 make a new version for a correction. Source publication, tagging, and NuGet
@@ -77,5 +77,5 @@ publication are separate steps. A tag alone does not mean the package is on NuGe
 
 - With the .NET 8 SDK, `dotnet test tests/Compatibility` checks the replacement and its diagnostics using the .NET 8 test host. It does not use AutoMapper. With SDK 10, you can also open `Adinet.Mapping.slnx`; install the .NET 8 ASP.NET Core runtime to run the default tests, or use `-p:ContractTestFramework=net10.0` for a separate .NET 10 check.
 - `dotnet test tests/Reference14` runs the same consumer contract against the original, pinned 14.0.0 package in a separate test assembly. It is an optional development oracle, **not** a production dependency; [NuGet flags security advisories on that version](https://www.nuget.org/packages/AutoMapper/14.0.0).
-- For a stable build, start from a fresh HTTPS clone of the [official source repository](https://github.com/adinet-cl/Adinet.Mapping). Confirm independently that the intended commit is available there before running `dotnet pack src/Adinet.Mapping -c Release -o artifacts`. Local Git tracking references alone are not proof of publication. For an unpublished development build, use `-p:AdinetMappingVersion=0.1.0-dev.1` instead.
+- For a stable build, start from a fresh HTTPS clone of the [official source repository](https://github.com/adinet-cl/Adinet.Mapping). Confirm independently that the intended commit is available there before running `dotnet pack src/Adinet.Mapping -c Release -o artifacts`. Local Git tracking references alone are not proof of publication. For an unpublished development build, use `-p:AdinetMappingVersion=0.2.0-dev.1` instead.
 - To test those exact bytes, use a fresh NuGet package cache and a feed that serves only the local build for the ID `Adinet.Mapping`. Run `dotnet test tests/Compatibility -p:TestPackedLibrary=true` and `dotnet run --project tests/PackageConsumer -c Release`. For a development prerelease, pass the same version override to both commands.

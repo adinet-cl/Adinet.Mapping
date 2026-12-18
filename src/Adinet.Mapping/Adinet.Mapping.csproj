@@ -6,7 +6,7 @@
     <PublishRepositoryUrl>true</PublishRepositoryUrl>
     <RepositoryUrl>https://github.com/adinet-cl/Adinet.Mapping</RepositoryUrl>
     <Authors>Adinet.Mapping contributors</Authors>
-    <Description>Independent object mapper with a source-compatible subset of the AutoMapper 14 API.</Description>
+    <Description>Independent MIT-licensed .NET 8+ object mapper with a compiled expression-tree engine and AutoMapper 14 core API compatibility.</Description>
     <PackageLicenseExpression>MIT</PackageLicenseExpression>
     <PackageReadmeFile>README.md</PackageReadmeFile>
     <GenerateDocumentationFile>true</GenerateDocumentationFile>

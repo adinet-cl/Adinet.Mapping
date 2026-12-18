@@ -8,8 +8,8 @@ of an incomplete configuration.
 From this directory:
 
 ```sh
-dotnet pack ../../src/Adinet.Mapping -c Release -o ../../artifacts -p:AdinetMappingVersion=0.1.0-dev.1
-dotnet test -p:AdinetMappingVersion=0.1.0-dev.1
+dotnet pack ../../src/Adinet.Mapping -c Release -o ../../artifacts -p:AdinetMappingVersion=0.2.0-dev.1
+dotnet test -p:AdinetMappingVersion=0.2.0-dev.1
 ```
 
 Expected: three passed, zero failed. The local NuGet configuration selects
