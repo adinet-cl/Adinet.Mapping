@@ -9,6 +9,22 @@ public static class AdinetMappingExtensions
     /// <typeparam name="TSource">The source element type.</typeparam>
     /// <typeparam name="TDestination">The destination element type.</typeparam>
     /// <param name="mapper">The mapper instance.</param>
+    /// <param name="source">The mutable source span of elements to map.</param>
+    /// <param name="destination">The pre-allocated destination span receiving mapped elements.</param>
+    /// <returns>The number of mapped elements written to <paramref name="destination"/>.</returns>
+    /// <exception cref="ArgumentNullException">Thrown when <paramref name="mapper"/> is <see langword="null"/>.</exception>
+    /// <exception cref="ArgumentException">Thrown when <paramref name="destination"/> is shorter than <paramref name="source"/>.</exception>
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    public static int MapSpan<TSource, TDestination>(
+        this IMapper mapper,
+        Span<TSource> source,
+        Span<TDestination> destination) =>
+        MapSpan(mapper, (ReadOnlySpan<TSource>)source, destination);
+
+    /// <summary>Maps all elements of <paramref name="source"/> directly into <paramref name="destination"/> without intermediate collection allocations.</summary>
+    /// <typeparam name="TSource">The source element type.</typeparam>
+    /// <typeparam name="TDestination">The destination element type.</typeparam>
+    /// <param name="mapper">The mapper instance.</param>
     /// <param name="source">The source span of elements to map.</param>
     /// <param name="destination">The pre-allocated destination span receiving mapped elements.</param>
     /// <returns>The number of mapped elements written to <paramref name="destination"/>.</returns>
