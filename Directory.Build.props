@@ -1,6 +1,6 @@
 <Project>
   <PropertyGroup>
-    <AdinetMappingVersion>0.2.0</AdinetMappingVersion>
+    <AdinetMappingVersion>0.3.0</AdinetMappingVersion>
     <ImplicitUsings>enable</ImplicitUsings>
     <Nullable>enable</Nullable>
   </PropertyGroup>
