@@ -41,9 +41,9 @@ In ASP.NET Core, `builder.Services.AddAutoMapper(typeof(CustomerProfile));` (alo
 
 ## Engine & performance architecture
 
-- **Unified expression-tree compiler**: All maps—including convention properties, `ForMember` expressions, null-safe chained member paths, nested object graphs, constructors/records, and collections—compile to strongly typed delegates (`Func<TSource, TDestination, bool, int, ResolutionContext, TDestination>`) with zero boxing on typed `Map<TSource, TDestination>` calls.
-- **Zero-copy/low-allocation collection kernels**: Uses `CollectionsMarshal.AsSpan` and pre-sized arrays/lists with hoisted element delegates for `List<T>`, `T[]`, `HashSet<T>`, `Dictionary<TKey, TValue>`, and custom `ICollection<T>` destinations.
-- **O(1) dispatch & startup metadata cache**: Type metadata (`TypeDetails`) and flattening paths (`FlatteningResolver`) are cached per type, and runtime plan tables are stored in `FrozenDictionary` with reference-identity `Type` comparison.
+- **Unified expression-tree compiler**: All maps—including convention properties, `ForMember` expressions, null-safe chained member paths, nested object graphs, constructors/records, and collections—compile to strongly typed delegates (`Func<TSource, TDestination, bool, int, ResolutionContext, TDestination>`) with zero boxing on typed `Map<TSource, TDestination>` calls, `MemberInit` construction, and elided `try/catch` blocks on compiler-generated auto-properties and lossless numeric widenings.
+- **Inlined collection loops & zero-allocation kernels**: Inlines non-recursive element mappings directly into compiled `List<T>` and `T[]` loops, uses `CollectionsMarshal.AsSpan` and pre-sized arrays/lists with hoisted element delegates for fallback/generic paths (`List<T>`, `T[]`, `HashSet<T>`, `Dictionary<TKey, TValue>`, custom `ICollection<T>`), and provides `MapSpan<TSource, TDestination>` for zero container allocations.
+- **O(1) dispatch & startup metadata cache**: Type metadata (`TypeDetails`) and flattening paths (`FlatteningResolver`) are cached per type, runtime plan tables are stored in `FrozenDictionary` with reference-identity `Type` comparison, and compiled fast-new element delegates cache without `hasExisting`/depth boilerplate.
 
 ## Compatibility boundary
 
@@ -52,7 +52,16 @@ In ASP.NET Core, `builder.Services.AddAutoMapper(typeof(CustomerProfile));` (alo
 - **Rich member & map configuration**: Supports `ReverseMap()` (including `ForMember` and flattened `ForPath` reversal), `ForPath`, `ForAllMembers`, `ForMember(string, ...)`, `Condition`, `PreCondition`, `NullSubstitute`, `SetMappingOrder`, `BeforeMap`/`AfterMap` (2-arg, 3-arg, and `<TAction>`), `IValueResolver`, `IMemberValueResolver`, `IValueConverter`, `ITypeConverter` / `ConvertUsing`, `MemberList` (`Destination`, `Source`, `None`), `ForSourceMember`, `AllowNullCollections`, `AllowNullDestinationValues`, `AddGlobalIgnore`, and `ShouldMapProperty`.
 - **Polymorphism & cyclic graphs**: Supports `Include`, `IncludeBase`, `IncludeAllDerived`, `PreserveReferences()`, `MaxDepth` (including `AutoMapper.Internal.IProfileExpressionInternal.ForAllMaps`), non-generic `CreateMap(Type, Type)` and `Map(object?, Type, Type)` overloads, and `MapperConfigurationExpression`.
 - **Built-in conversions**: Handles `Nullable<T>` lifting/unwrapping, numeric conversions, `Enum` ↔ `Enum`/`string`/numeric conversions, `ToString()`, `string` parsing (`Guid`, primitives, dates), implicit/explicit conversion operators, `HashSet<T>`/`ISet<T>`, and `Dictionary<TKey, TValue>`/`IReadOnlyDictionary<TKey, TValue>`.
-- **Backwards-compatible interfaces**: Custom `IMapper` and `IMemberConfigurationExpression` implementations keep compiling; unsupported default-interface members throw `NotSupportedException`.
+- **Backwards-compatible interfaces**: Custom `IMapper`, `IConfigurationProvider`, and `IMemberConfigurationExpression` implementations keep compiling; unsupported default-interface members throw `NotSupportedException`.
+
+## Modern .NET extensions & preventive diagnostics
+
+Adinet.Mapping adds additive APIs (also in the `AutoMapper` namespace) beyond AutoMapper 14:
+
+- **`MapSpan<TSource, TDestination>(ReadOnlySpan<TSource>, Span<TDestination>)`**: Maps directly into caller-provided `stackalloc` or `ArrayPool<T>` buffers with zero container allocations (and 0 B total heap allocations for struct-to-struct maps).
+- **`MapStream<TSource, TDestination>(IAsyncEnumerable<TSource>, CancellationToken)`**: Lazily maps async sequences element by element without buffering the whole stream in memory.
+- **`TryMap`**: Typed (`TryMap<TSource, TDestination>`) and untyped (`TryMap<TDestination>`) helpers returning `bool` + `out error` instead of throwing in batch loops.
+- **`AnalyzeConfiguration()` & `ExplainAllMaps()`**: Static configuration auditing returning `ConfigurationAnalysisReport` (`ThrowIfErrors()`, `ThrowIfWarningsOrErrors()`) covering validation errors, `UnguardedReferenceCycle` (Tarjan SCC across maps lacking `PreserveReferences()` or `MaxDepth(...)`), `NarrowingConversion`, `NullableToNonNullableValue`, and `RuntimeStringParsing`, plus sorted full-configuration explanations.
 
 | Supported | Not a drop-in replacement for |
 | --- | --- |
